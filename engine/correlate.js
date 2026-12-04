@@ -175,8 +175,13 @@ function correlateFindings(rawFindings = [], context = {}) {
     neckbeard = null,
     edgelord = null,
     vibesRiskByFile = new Map(),
+    attackSurface = null,
     nowMs = Date.now(),
   } = context;
+
+  const reachableByFile = (attackSurface && attackSurface.reachableByFile && typeof attackSurface.reachableByFile === 'object')
+    ? attackSurface.reachableByFile
+    : null;
 
   const { extFiles, bridges, fileBoundaries } = collectBoundarySets(neckbeard);
   const edgelordFindings = importEdgelordBreaches(edgelord);
@@ -211,6 +216,30 @@ function correlateFindings(rawFindings = [], context = {}) {
       : 0;
     if (prismScore >= 0.6) {
       f.prismRiskScore = Math.round(prismScore * 100) / 100;
+    }
+
+    // Enrich with code-flow / attack-surface reachability (entry -> call chain -> sink)
+    if (reachableByFile && f.location.file) {
+      const reach = reachableByFile[f.location.file];
+      if (reach) {
+        f.reachability = {
+          reachableFromEntry: true,
+          unguardedPath: Boolean(reach.unguardedPath),
+          entryMethod: reach.entryMethod || '',
+          entryRoute: reach.entryRoute || '',
+          pathId: reach.pathId || '',
+          callChain: Array.isArray(reach.callChain) ? reach.callChain.slice(0, 12) : [],
+          guardsOnPath: Array.isArray(reach.guardsOnPath) ? reach.guardsOnPath : [],
+        };
+        if (!f.location.route && reach.entryRoute) f.location.route = reach.entryRoute;
+        if (!f.location.method && reach.entryMethod) f.location.method = reach.entryMethod;
+      } else if (f.verification === 'static-only') {
+        f.reachability = {
+          reachableFromEntry: false,
+          unguardedPath: false,
+          unreachableStatic: true,
+        };
+      }
     }
 
     // Recompute canonical fingerprint after route-to-file mapping so SAST + DAST merge cleanly
@@ -252,6 +281,10 @@ function correlateFindings(rawFindings = [], context = {}) {
     if (verDiff !== 0) return verDiff;
     const bridgeDiff = (b.location.isBridge ? 1 : 0) - (a.location.isBridge ? 1 : 0);
     if (bridgeDiff !== 0) return bridgeDiff;
+    const unguardedDiff = (b.reachability && b.reachability.unguardedPath ? 1 : 0) - (a.reachability && a.reachability.unguardedPath ? 1 : 0);
+    if (unguardedDiff !== 0) return unguardedDiff;
+    const reachDiff = (b.reachability && b.reachability.reachableFromEntry ? 1 : 0) - (a.reachability && a.reachability.reachableFromEntry ? 1 : 0);
+    if (reachDiff !== 0) return reachDiff;
     const fileCmp = (a.location.file || a.location.route).localeCompare(b.location.file || b.location.route);
     if (fileCmp !== 0) return fileCmp;
     return (a.location.line || 0) - (b.location.line || 0);

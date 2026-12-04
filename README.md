@@ -112,7 +112,8 @@ Before running any scanner or emitting an audit report, **Paranoid Pete / Petra*
 | Skill / Subagent | Purpose |
 | :--- | :--- |
 | `/tinfoil` | Core 3 Gates, read-only fence, level slider (`lite \| full \| paranoid \| off`), alter-ego toggle (`pete \| petra`), and status inspector ([`skills/tinfoil/SKILL.md`](skills/tinfoil/SKILL.md)). |
-| `/tinfoil-audit` | Full SAST/SCA/DAST correlation audit, Crew peer enrichment, deterministic artifact suite emission, and `[TINFOIL-AUDIT id=...]` wire summary ([`skills/tinfoil-audit/SKILL.md`](skills/tinfoil-audit/SKILL.md)). |
+| `/tinfoil-audit` | Full SAST/SCA/DAST correlation audit, attack-surface graph fusion, deterministic artifact suite emission, and `[TINFOIL-AUDIT id=...]` wire summary ([`skills/tinfoil-audit/SKILL.md`](skills/tinfoil-audit/SKILL.md)). |
+| `/tinfoil-surface` | Builds the multi-source code-flow & attack-surface execution graph (`attack-surface.json` + `attack-graph.mmd`) fusing `rustygraphify-out/graph.json`, `.neckbeard.json`, VIBES PRISM, and a zero-dep multi-language fallback analyzer ([`skills/tinfoil-surface/SKILL.md`](skills/tinfoil-surface/SKILL.md)). |
 | `/tinfoil-dast` | Scoped loopback or attested remote DAST execution enforcing `engine/dast-gate.js` and `engine/runner.js` (`shell: false`) ([`skills/tinfoil-dast/SKILL.md`](skills/tinfoil-dast/SKILL.md)). |
 | `/tinfoil-ingest` | Universal hardened ingestion of SARIF 2.1.0 and all 10 non-SARIF webapp/SBOM/test adapters ([`skills/tinfoil-ingest/SKILL.md`](skills/tinfoil-ingest/SKILL.md)). |
 | `/tinfoil-reverify` | Targeted post-fix re-run of affected SAST rules / dynamic exploit reproducers to transition findings to `verified-fixed` ([`skills/tinfoil-reverify/SKILL.md`](skills/tinfoil-reverify/SKILL.md)). |
@@ -179,6 +180,7 @@ node scripts/install-all.js --harness claude,cursor,antigravity
 
 # 3. Use the deterministic CLI engine directly
 node engine/cli.js tools
+node engine/cli.js graph --repo . --out security-audit
 node engine/cli.js dast-check --target http://127.0.0.1:3000
 node engine/cli.js ingest --in .security-audit/raw/semgrep.sarif --out security-audit --rainmaker
 

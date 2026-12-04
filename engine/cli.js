@@ -9,6 +9,7 @@ const { detectInstalledScanners } = require('./runner');
 const { ingestFile } = require('./ingest');
 const { correlateFindings, reverifyFindings } = require('./correlate');
 const { emitAllArtifacts } = require('./emit');
+const { buildAttackSurfaceGraph, writeAttackSurfaceArtifacts } = require('./attack-graph');
 const { readPeerContext } = require('../hooks/peer-bridge');
 const { readJsonObjectBounded, resolveContainedPath } = require('../lib/fs-safe');
 
@@ -40,6 +41,10 @@ function parseArgs(argv = []) {
     approvedBy: null,
     touched: [],
     rainmaker: false,
+    noGraph: false,
+    skipRustyGraphify: false,
+    maxDepth: 8,
+    maxPaths: 500,
     json: false,
   };
 
@@ -55,6 +60,10 @@ function parseArgs(argv = []) {
     else if (a === '--persona' && argv[i + 1]) opts.persona = argv[++i].toLowerCase();
     else if (a === '--approved-by' && argv[i + 1]) opts.approvedBy = argv[++i];
     else if (a === '--touched' && argv[i + 1]) opts.touched.push(...argv[++i].split(',').filter(Boolean));
+    else if (a === '--max-depth' && argv[i + 1]) opts.maxDepth = Number(argv[++i]) || 8;
+    else if (a === '--max-paths' && argv[i + 1]) opts.maxPaths = Number(argv[++i]) || 500;
+    else if (a === '--no-graph') opts.noGraph = true;
+    else if (a === '--skip-rustygraphify') opts.skipRustyGraphify = true;
     else if (a === '--human-confirmed') opts.humanConfirmed = true;
     else if (a === '--rainmaker') opts.rainmaker = true;
     else if (a === '--json') opts.json = true;
@@ -68,9 +77,10 @@ function usage() {
     '',
     'Commands:',
     '  tools         Detect installed SAST/SCA/DAST scanners on PATH (never auto-installs)',
+    '  graph         Build multi-source code-flow & attack-surface execution graph (alias: surface)',
     '  dast-check    Verify DAST target scope & cryptographic attestation (--target <url>)',
     '  dast-attest   Issue immutable DAST Authorization Attestation (--human-confirmed required)',
-    '  ingest        Ingest SARIF / webapp scanner reports, correlate with Crew peers, emit artifacts',
+    '  ingest        Ingest SARIF / webapp scanner reports, correlate with graph & Crew peers, emit artifacts',
     '  reverify      Update existing findings.json with targeted post-fix scan/test receipts',
     '  help          Show this usage text',
   ].join('\n');
@@ -86,6 +96,25 @@ async function runCli(argv = process.argv.slice(2)) {
   if (opts.cmd === 'tools') {
     const res = detectInstalledScanners(process.env);
     return { exitCode: 0, data: res };
+  }
+
+  if (opts.cmd === 'graph' || opts.cmd === 'surface') {
+    const res = writeAttackSurfaceArtifacts(opts.repo, opts.outDir, {
+      maxDepth: opts.maxDepth,
+      maxPaths: opts.maxPaths,
+      skipRustyGraphify: opts.skipRustyGraphify,
+    });
+    return {
+      exitCode: 0,
+      data: {
+        written: { attackSurface: res.jsonRel, attackGraph: res.mmdRel },
+        dataSourcesUsed: res.surface.dataSourcesUsed,
+        gapsFilled: res.surface.gapsFilled,
+        stats: res.surface.stats,
+        dastTargets: res.surface.dastTargets,
+        topAttackPaths: res.surface.attackPaths.slice(0, 20),
+      },
+    };
   }
 
   if (opts.cmd === 'dast-check') {
@@ -127,10 +156,18 @@ async function runCli(argv = process.argv.slice(2)) {
     }
 
     const peer = readPeerContext(opts.repo);
+    const attackSurface = opts.noGraph
+      ? null
+      : buildAttackSurfaceGraph(opts.repo, {
+          maxDepth: opts.maxDepth,
+          maxPaths: opts.maxPaths,
+          skipRustyGraphify: opts.skipRustyGraphify,
+        });
     const correlated = correlateFindings(rawFindings, {
       neckbeard: peer.neckbeard,
       edgelord: peer.edgelord,
       vibesRiskByFile: peer.vibesRiskByFile,
+      attackSurface,
     });
 
     const detected = detectInstalledScanners(process.env);
@@ -144,6 +181,7 @@ async function runCli(argv = process.argv.slice(2)) {
       scannersRun: [...scannersRun],
       notChecked,
       neckbeard: peer.neckbeard,
+      attackSurface,
       dastAttestation,
       persona: opts.persona,
       appendRainmaker: opts.rainmaker,

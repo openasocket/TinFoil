@@ -77,6 +77,7 @@ function buildCensoredTinfoilStore({
   persona = 'pete',
   outDirRel = 'security-audit',
   hasDastAttestation = false,
+  hasAttackSurface = false,
   shared = true,
 }) {
   const { counts, posture } = summarizeCounts(findings);
@@ -91,6 +92,10 @@ function buildCensoredTinfoilStore({
     reportPdf: `${safeOut}/security-report.pdf`,
     neckbeardHandoff: `${safeOut}/remediation-handoff.md`,
   };
+  if (hasAttackSurface) {
+    artifacts.attackSurface = `${safeOut}/attack-surface.json`;
+    artifacts.attackGraph = `${safeOut}/attack-graph.mmd`;
+  }
   if (hasDastAttestation) {
     artifacts.dastAttestation = `${safeOut}/dast-authorization-attestation.json`;
   }

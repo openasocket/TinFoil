@@ -28,6 +28,7 @@
   "skills": [
     "tinfoil",
     "tinfoil-audit",
+    "tinfoil-surface",
     "tinfoil-dast",
     "tinfoil-ingest",
     "tinfoil-reverify",

@@ -29,7 +29,7 @@ Formal AppSec & SAST/DAST Verification Auditor (`Paranoid Pete` / `Paranoid Petr
 
 ## Skills & Crew Wire
 
-Levels (`/tinfoil` `lite|full|paranoid|off`, alter-ego `pete|petra`). Skills: `/tinfoil-{audit,dast,ingest,reverify,report,memory}`. Wire: `[TINFOIL-AUDIT id=<wire-id> ...]`, `[CREW-PUSHBACK]`, `[CREW-SYNC]`.
+Levels (`/tinfoil` `lite|full|paranoid|off`, alter-ego `pete|petra`). Skills: `/tinfoil-{audit,surface,dast,ingest,reverify,report,memory}`. Wire: `[TINFOIL-AUDIT id=<wire-id> ...]`, `[CREW-PUSHBACK]`, `[CREW-SYNC]`.
 
 ## Git Commit Trailer
 
