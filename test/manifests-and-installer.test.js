@@ -1,0 +1,113 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+
+const ROOT = path.resolve(__dirname, '..');
+const { registerPersonaPresence, syncAllHarnesses } = require('../scripts/install-all');
+
+test('AGENTS.md <= 110 lines and byte-identical to skills/tinfoil/SKILL.md body', () => {
+  const agentsMd = fs.readFileSync(path.join(ROOT, 'AGENTS.md'), 'utf8');
+  const skillMd = fs.readFileSync(path.join(ROOT, 'skills', 'tinfoil', 'SKILL.md'), 'utf8');
+  const lineCount = agentsMd.split(/\r?\n/).length;
+  assert.ok(lineCount <= 110, `AGENTS.md has ${lineCount} lines (cap 110)`);
+
+  const skillBody = skillMd.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n+/, '');
+  assert.equal(agentsMd.trim(), skillBody.trim(), 'AGENTS.md must be byte-identical to skills/tinfoil/SKILL.md body');
+  assert.match(skillMd, /Crew: TinFoil/);
+  assert.match(skillMd, /https:\/\/thecrewis\.here/);
+  assert.match(skillMd, /CREW_GIT_TRAILERS/);
+  assert.ok(fs.existsSync(path.join(ROOT, 'CREW_PROTOCOL.md')), 'CREW_PROTOCOL.md required for Crew Persona Browser');
+  assert.ok(fs.existsSync(path.join(ROOT, 'skills', 'tinfoil-memory', 'SKILL.md')), 'tinfoil-memory skill required');
+});
+
+test('install-all.js --dry-run exits 0 with zero disk writes and registers clean §4.5 descriptor without installerTargets', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'tinfoil-home-'));
+  const tmpCrew = path.join(tmpHome, '.config', 'crew');
+  const env = { ...process.env, HOME: tmpHome, CREW_CONFIG_DIR: tmpCrew, PATH: '/usr/bin:/bin' };
+
+  // 1. CLI --dry-run exits 0 and writes nothing
+  const out = execFileSync(process.execPath, [path.join(ROOT, 'scripts', 'install-all.js'), '--dry-run', '--json'], {
+    cwd: ROOT,
+    env,
+    encoding: 'utf8',
+  });
+  const parsed = JSON.parse(out);
+  assert.equal(parsed.dryRun, true);
+  assert.equal(fs.existsSync(tmpCrew), false, '--dry-run must perform zero disk writes');
+
+  // 2. Selective --harness cursor,opencode,grok,antigravity,pi registration + §4.5 registry write
+  fs.mkdirSync(path.join(tmpHome, '.cursor'), { recursive: true });
+  fs.mkdirSync(path.join(tmpHome, '.config', 'opencode'), { recursive: true });
+  fs.mkdirSync(path.join(tmpHome, '.grok'), { recursive: true });
+  fs.mkdirSync(path.join(tmpHome, '.gemini', 'config', 'plugins'), { recursive: true });
+  fs.mkdirSync(path.join(tmpHome, '.pi', 'agent'), { recursive: true });
+
+  const syncReport = syncAllHarnesses({
+    env,
+    dryRun: false,
+    harnesses: ['cursor', 'opencode', 'grok', 'antigravity', 'pi'],
+  });
+  assert.equal(syncReport.errors.length, 0);
+  assert.equal(syncReport.presence.registered, true);
+
+  // Verify OpenCode full package + working ESM loader shim
+  const ocLoader = path.join(tmpHome, '.config', 'opencode', 'plugins', 'tinfoil.mjs');
+  assert.ok(fs.existsSync(ocLoader), 'OpenCode loader shim exists');
+  assert.ok(fs.existsSync(path.join(tmpHome, '.config', 'opencode', 'plugins', 'tinfoil', 'lib', 'fs-safe.js')), 'OpenCode full package copied');
+
+  // Verify Grok config.toml enabled plugins
+  const grokToml = fs.readFileSync(path.join(tmpHome, '.grok', 'config.toml'), 'utf8');
+  assert.match(grokToml, /enabled\s*=\s*\[.*"tinfoil".*\]/);
+
+  // Verify Antigravity 1x skills mode moves agents/ -> agents.disabled/ and removes agents key
+  const agyDir = path.join(tmpHome, '.gemini', 'config', 'plugins', 'tinfoil');
+  assert.equal(fs.existsSync(path.join(agyDir, 'agents')), false);
+  assert.ok(fs.existsSync(path.join(agyDir, 'agents.disabled', 'tinfoil-auditor.md')));
+  const agyManifest = JSON.parse(fs.readFileSync(path.join(agyDir, 'plugin.json'), 'utf8'));
+  assert.equal('agents' in agyManifest, false);
+
+  // Verify Pi extension synced directly
+  assert.ok(fs.existsSync(path.join(tmpHome, '.pi', 'agent', 'extensions', 'tinfoil', 'pi-extension', 'index.js')));
+
+  const regJsonPath = path.join(tmpCrew, 'registry', 'personas', 'tinfoil.json');
+  assert.ok(fs.existsSync(regJsonPath), 'registry/personas/tinfoil.json written');
+  const regObj = JSON.parse(fs.readFileSync(regJsonPath, 'utf8'));
+  assert.equal(regObj.id, 'tinfoil');
+  assert.equal(regObj.squad, 'domaincraft');
+  assert.equal('installerTargets' in regObj, false, 'installerTargets must be stripped for Rust deny_unknown_fields');
+
+  // Verify Crew canonical presence.jsonl schema
+  const presenceLog = fs.readFileSync(path.join(tmpCrew, 'registry', 'presence.jsonl'), 'utf8');
+  assert.ok(!presenceLog.includes('\r'), 'presence.jsonl must be LF-only');
+  assert.ok(Buffer.byteLength(presenceLog, 'utf8') < 4096);
+  const presenceRec = JSON.parse(presenceLog.trim());
+  assert.equal(presenceRec.event, 'persona_installed');
+  assert.equal(presenceRec.id, 'tinfoil');
+  assert.equal(presenceRec.kind, 'domaincraft');
+  assert.equal(presenceRec.squad, 'domaincraft');
+  assert.equal(presenceRec.wireEnvelope, '[TINFOIL-AUDIT]');
+  assert.equal(presenceRec.enclaveAware, true);
+  assert.ok(typeof presenceRec.timestamp === 'string' && presenceRec.timestamp.endsWith('Z'));
+
+  // 3. Validate directly with Crew/scripts/validate-manifests.js and Crew/scripts/crew-ensemble.js if sibling Crew repo exists
+  const crewDir = path.resolve(ROOT, '..', 'Crew');
+  const crewValidatorPath = path.join(crewDir, 'scripts', 'validate-manifests.js');
+  if (fs.existsSync(crewValidatorPath)) {
+    const { validatePersonaRepo } = require(crewValidatorPath);
+    const rep = validatePersonaRepo(ROOT);
+    assert.equal(rep.ok, true, `Crew validate-manifests.js errors: ${rep.errors.join('; ')}`);
+  }
+  const crewEnsemblePath = path.join(crewDir, 'scripts', 'crew-ensemble.js');
+  if (fs.existsSync(crewEnsemblePath)) {
+    const { validateAndNormalizeDescriptor } = require(crewEnsemblePath);
+    const repoManifestCheck = validateAndNormalizeDescriptor(fs.readFileSync(path.join(ROOT, 'crew-persona.json'), 'utf8'), 'tinfoil');
+    assert.equal(repoManifestCheck.ok, true, `Crew crew-ensemble.js rejected repo crew-persona.json: ${repoManifestCheck.reason}`);
+    const dropInCheck = validateAndNormalizeDescriptor(fs.readFileSync(regJsonPath, 'utf8'), 'tinfoil');
+    assert.equal(dropInCheck.ok, true, `Crew crew-ensemble.js rejected drop-in registry JSON: ${dropInCheck.reason}`);
+  }
+});

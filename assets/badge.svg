@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="456" height="28" viewBox="0 0 456 28" role="img" aria-label="TinFoil Verified · Scoped &amp; Attested · SARIF + DAST">
+  <defs>
+    <linearGradient id="tfBg" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0b0e0c"/>
+      <stop offset="100%" stop-color="#111714"/>
+    </linearGradient>
+    <linearGradient id="tfAccent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.5" y="0.5" width="455" height="27" rx="5" fill="url(#tfBg)" stroke="#22d3ee" stroke-opacity="0.45"/>
+  <rect x="1" y="1" width="126" height="26" rx="4" fill="url(#tfAccent)" fill-opacity="0.14"/>
+  <line x1="127" y1="3" x2="127" y2="25" stroke="#22d3ee" stroke-opacity="0.35"/>
+  <circle cx="15" cy="14" r="4.5" fill="#22c55e"/>
+  <circle cx="15" cy="14" r="7" fill="none" stroke="#22c55e" stroke-opacity="0.4" stroke-width="1"/>
+  <text x="27" y="18" fill="#e2f8fc" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700">TinFoil Verified</text>
+  <text x="140" y="18" fill="#22d3ee" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600">Scoped &amp; Attested</text>
+  <text x="274" y="18" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">|</text>
+  <text x="288" y="18" fill="#22c55e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600">SARIF 2.1.0 + DAST</text>
+</svg>

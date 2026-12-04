@@ -1,0 +1,17 @@
+{
+  "name": "tinfoil",
+  "owner": {
+    "name": "tinfoil contributors"
+  },
+  "metadata": {
+    "description": "Formal AppSec, scoped DAST attestation, universal SAST/DAST correlation, and auditable SARIF/STRIDE/HTML/PDF security reports.",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "tinfoil",
+      "source": "./",
+      "description": "Formal AppSec, scoped DAST attestation, universal SAST/DAST correlation, and auditable SARIF/STRIDE/HTML/PDF security reports."
+    }
+  ]
+}

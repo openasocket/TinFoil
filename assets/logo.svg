@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="TinFoil Logo">
+  <rect width="256" height="256" rx="36" fill="#0b0e0c"/>
+  <rect x="8" y="8" width="240" height="240" rx="30" fill="none" stroke="#22d3ee" stroke-opacity="0.35" stroke-width="2"/>
+  <path d="M56 112 L92 52 L128 36 L164 52 L200 112 L182 122 L128 106 L74 122 Z" fill="#111714" stroke="#22d3ee" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M92 52 L128 106 L164 52 M128 36 L128 106" fill="none" stroke="#22d3ee" stroke-opacity="0.65" stroke-width="2.5"/>
+  <circle cx="96" cy="148" r="24" fill="#0b0e0c" stroke="#e2f8fc" stroke-width="4"/>
+  <circle cx="160" cy="148" r="24" fill="#0b0e0c" stroke="#e2f8fc" stroke-width="4"/>
+  <line x1="120" y1="148" x2="136" y2="148" stroke="#e2f8fc" stroke-width="4"/>
+  <circle cx="101" cy="145" r="5" fill="#22d3ee"/>
+  <circle cx="165" cy="145" r="5" fill="#22d3ee"/>
+  <path d="M74 126 Q96 112 118 122" fill="none" stroke="#e2f8fc" stroke-width="3.5" stroke-linecap="round"/>
+  <path d="M138 124 Q160 116 182 124" fill="none" stroke="#e2f8fc" stroke-width="3.5" stroke-linecap="round"/>
+  <path d="M108 192 Q128 186 148 192" fill="none" stroke="#94a3b8" stroke-width="3.5" stroke-linecap="round"/>
+  <path d="M64 216 L92 184 L128 206 L164 184 L192 216" fill="none" stroke="#22d3ee" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
