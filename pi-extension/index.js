@@ -113,7 +113,7 @@ export default function registerTinfoilPi(host) {
     },
   });
 
-  for (const skillCmd of ['tinfoil-audit', 'tinfoil-dast', 'tinfoil-ingest', 'tinfoil-reverify', 'tinfoil-report', 'tinfoil-memory']) {
+  for (const skillCmd of ['tinfoil-audit', 'tinfoil-surface', 'tinfoil-dast', 'tinfoil-ingest', 'tinfoil-reverify', 'tinfoil-report', 'tinfoil-memory']) {
     host.registerCommand(skillCmd, {
       description: `Run /skill:${skillCmd}`,
       handler: (args, ctx) => {

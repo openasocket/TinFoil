@@ -11,6 +11,7 @@ const { emitFindingsCsv, emitFindingsJson, buildCensoredTinfoilStore } = require
 const { emitThreatModelMarkdown } = require('./threat-model');
 const { emitNeckbeardHandoffMarkdown, appendRainmakerSecurityProposals } = require('./handoff');
 const { emitSecurityReportHtml, emitSecurityReportPdfBuffer } = require('./report');
+const { renderAttackGraphMermaid } = require('../attack-graph');
 
 function emitAllArtifacts({
   repoRoot = process.cwd(),
@@ -19,6 +20,7 @@ function emitAllArtifacts({
   scannersRun = [],
   notChecked = [],
   neckbeard = null,
+  attackSurface = null,
   dastAttestation = null,
   persona = 'pete',
   shared = true,
@@ -46,7 +48,7 @@ function emitAllArtifacts({
   });
   const findingsDoc = emitFindingsJson({ findings, gitStamp, scannersRun, notChecked, persona });
   const csvText = emitFindingsCsv(findings);
-  const threatMd = emitThreatModelMarkdown({ findings, neckbeard, gitStamp, notChecked });
+  const threatMd = emitThreatModelMarkdown({ findings, neckbeard, attackSurface, gitStamp, notChecked });
   const handoffMd = emitNeckbeardHandoffMarkdown({
     findings,
     gitStamp,
@@ -80,6 +82,11 @@ function emitAllArtifacts({
     reportPdf: writeArtifact('security-report.pdf', reportPdf).relPosix,
   };
 
+  if (attackSurface) {
+    written.attackSurface = writeArtifact('attack-surface.json', JSON.stringify(attackSurface, null, 2) + '\n').relPosix;
+    written.attackGraph = writeArtifact('attack-graph.mmd', renderAttackGraphMermaid(attackSurface)).relPosix;
+  }
+
   let tinfoilStore = null;
   if (writeIndex) {
     tinfoilStore = buildCensoredTinfoilStore({
@@ -89,6 +96,7 @@ function emitAllArtifacts({
       persona,
       outDirRel: outRel,
       hasDastAttestation: Boolean(dastAttestation),
+      hasAttackSurface: Boolean(attackSurface),
       shared,
     });
     const storeTarget = resolveContainedPath(repoRoot, '.tinfoil.json', '.tinfoil.json');

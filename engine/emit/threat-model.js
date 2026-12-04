@@ -3,6 +3,7 @@
 // Seeds from .neckbeard.json architecture.modules & flows when present, else falls back cleanly.
 
 const { sanitizeText } = require('../../lib/censor');
+const { renderAttackGraphMermaid } = require('../attack-graph');
 
 const STRIDE_MAP = Object.freeze([
   { letter: 'S', name: 'Spoofing', cwes: ['CWE-287', 'CWE-798', 'CWE-384', 'CWE-306'] },
@@ -89,27 +90,47 @@ function buildMermaidDfd(neckbeard, findings) {
 function emitThreatModelMarkdown({
   findings = [],
   neckbeard = null,
+  attackSurface = null,
   gitStamp = {},
   notChecked = [],
 }) {
   const openFindings = findings.filter((f) => f.status === 'open' || f.status === 'in-remediation');
+  const hasAttackPaths = Boolean(attackSurface && Array.isArray(attackSurface.attackPaths) && attackSurface.attackPaths.length > 0);
+  const seedSources = (attackSurface && Array.isArray(attackSurface.dataSourcesUsed) && attackSurface.dataSourcesUsed.length > 0)
+    ? attackSurface.dataSourcesUsed.join('; ')
+    : (neckbeard ? '`.neckbeard.json` trust-boundary & flow map (read-only)' : 'Standalone fallback boundary scan');
+
   const lines = [
-    '# TinFoil STRIDE Threat Model & Trust-Boundary Analysis',
+    '# TinFoil STRIDE Threat Model & Attack-Surface Execution Flow',
     '',
     `- **Audit Commit:** \`${gitStamp.gitCommit || '0'.repeat(40)}\``,
     `- **Audit Tree:** \`${gitStamp.gitTree || '0'.repeat(40)}\``,
     `- **Audit Dirty:** \`${gitStamp.gitDirty ? 'yes' : 'no'}\``,
-    `- **Architecture Seed:** ${neckbeard ? '`.neckbeard.json` trust-boundary & flow map (read-only)' : 'Standalone fallback boundary scan'}`,
+    `- **Graph & Boundary Sources:** ${seedSources}`,
     '',
-    '## 1. Data-Flow & Trust-Boundary Diagram',
+    '## 1. Data-Flow & Invocation-Chain Diagram',
     '',
-    buildMermaidDfd(neckbeard, openFindings),
+    hasAttackPaths ? `\`\`\`mermaid\n${renderAttackGraphMermaid(attackSurface, 12).trimEnd()}\n\`\`\`` : buildMermaidDfd(neckbeard, openFindings),
     '',
+  ];
+
+  if (hasAttackPaths) {
+    lines.push('## 1b. Prioritized Entry-to-Sink Attack Chains', '');
+    lines.push('| Path | Entry | Sink & CWE | Hops | Guards on Path | Risk |');
+    lines.push('|---|---|---|---|---|---|');
+    for (const p of attackSurface.attackPaths.slice(0, 15)) {
+      const guardLabel = p.unguarded ? '**NONE (unguarded)**' : p.guardsOnPath.join(', ');
+      lines.push(`| \`${p.id}\` | \`${p.entryMethod} ${p.entryRoute}\` (\`${p.entryFile}\`) | \`${p.sink}\` (\`${p.cwe}\` · \`${p.sinkFile}:${p.sinkLine}\`) | ${p.hops} | ${guardLabel} | ${p.riskScore}/100 |`);
+    }
+    lines.push('');
+  }
+
+  lines.push(
     '## 2. STRIDE Threat Matrix (Correlated Against Active Findings)',
     '',
     '| STRIDE Category | Open Findings | Highest Verification | Representative Controls & Fixes |',
-    '|---|---|---|---|',
-  ];
+    '|---|---|---|---|'
+  );
 
   for (const cat of STRIDE_MAP) {
     const matched = openFindings.filter((f) =>
@@ -124,8 +145,11 @@ function emitThreatModelMarkdown({
   }
 
   lines.push('');
-  lines.push('## 3. Explicit Scope & Coverage Disclosures');
+  lines.push('## 3. Explicit Scope, Data-Source & Coverage Disclosures');
   lines.push('');
+  if (attackSurface && Array.isArray(attackSurface.gapsFilled) && attackSurface.gapsFilled.length > 0) {
+    lines.push(`- **Graph Gaps Auto-Filled:** ${attackSurface.gapsFilled.join('; ')}`);
+  }
   lines.push(`- **Not checked:** ${notChecked.length ? notChecked.join('; ') : 'All configured SAST/DAST adapters executed.'}`);
   lines.push('');
 

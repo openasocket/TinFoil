@@ -11,7 +11,7 @@ Run an end-to-end formal AppSec audit with zero source-code mutations.
 
 ## Procedure
 
-1. **Read Crew Peer Context (Read-Only):** Inspect `.neckbeard.json` (trust boundaries, `[ext]->[int]` bridges, `architecture.flows`, `load`), `.ai-audit/annotations.jsonl` (PRISM `risk_score >= 0.60`), and `.edgelord.json` (open red-team breaches).
+1. **Read Crew Peer Context & Map Attack Surface (Read-Only):** Inspect `.neckbeard.json` (trust boundaries, `[ext]->[int]` bridges, `architecture.flows`, `load`), `.ai-audit/annotations.jsonl` (PRISM `risk_score >= 0.60`), and `.edgelord.json` (open breaches), and run `node engine/cli.js graph --repo . --out security-audit` to build the entry-to-sink invocation graph (`attack-surface.json` + `attack-graph.mmd`, fusing `rustygraphify-out/graph.json` when present and auto-filling gaps via fallback scan).
 2. **Inventory Available Scanners:** Run `node engine/cli.js tools` to detect installed SAST/SCA/secret/IaC/DAST scanners on `PATH`. Never auto-install missing tools; record missing scanners under `Not checked:`.
 3. **Execute Static & Scoped Dynamic Checks:**
    - Run available static scanners (`semgrep`, `trivy`, `gitleaks`, `osv-scanner`, `checkov`, `bandit`, `gosec`) via `engine/runner.js` (`shell: false`) saving raw dumps to git-ignored `.security-audit/raw/`.

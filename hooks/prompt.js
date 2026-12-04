@@ -34,8 +34,8 @@ function parseCommand(rawPrompt) {
     return null;
   }
 
-  // Sub-skills: /, $, or @ prefix for /tinfoil-{audit,dast,ingest,reverify,report,memory}
-  const skillMatch = text.match(/^(?:\/|\$|@)(tinfoil-(?:audit|dast|ingest|reverify|report|memory))(?:\s+([\s\S]*))?$/i);
+  // Sub-skills: /, $, or @ prefix for /tinfoil-{audit,surface,dast,ingest,reverify,report,memory}
+  const skillMatch = text.match(/^(?:\/|\$|@)(tinfoil-(?:audit|surface|dast|ingest|reverify|report|memory))(?:\s+([\s\S]*))?$/i);
   if (skillMatch) {
     return { type: 'skill', skill: skillMatch[1].toLowerCase(), args: (skillMatch[2] || '').trim() };
   }
