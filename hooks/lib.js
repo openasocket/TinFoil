@@ -146,7 +146,7 @@ function readInput(timeoutMs = 1000, opts = {}) {
       done = true;
       const cleaned = raw.replace(/^\uFEFF/, '');
       if (!cleaned.trim()) {
-        resolve({});
+        resolve(failClosed ? { _parseError: 'empty or timed-out PreToolUse stdin' } : {});
         return;
       }
       try {

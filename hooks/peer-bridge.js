@@ -34,7 +34,8 @@ function readVibesPrismRisks(repoRoot) {
         const rec = JSON.parse(t);
         if (!isPlainObject(rec)) continue;
         const score = Number(rec.risk_score ?? rec.riskScore ?? (rec.prism && rec.prism.risk_score));
-        const file = normalizeRepoRelPath(rec.file || rec.path || '');
+        const rawFile = typeof rec.file === 'string' ? rec.file : (typeof rec.path === 'string' ? rec.path : '');
+        const file = normalizeRepoRelPath(rawFile);
         if (file && Number.isFinite(score) && score >= 0.6) {
           const prev = riskByFile.get(file) || 0;
           if (score > prev) riskByFile.set(file, score);
@@ -73,21 +74,35 @@ function readPeerContext(repoRoot = process.cwd()) {
   };
 }
 
+function countBoundaryEntries(section) {
+  if (Array.isArray(section)) return section.filter((v) => v !== null && v !== undefined).length;
+  if (!isPlainObject(section)) return 0;
+  let total = 0;
+  for (const val of Object.values(section)) {
+    if (Array.isArray(val)) total += val.filter((v) => v !== null && v !== undefined).length;
+    else if (val !== null && val !== undefined && typeof val !== 'boolean') total += 1;
+  }
+  return total;
+}
+
 function formatPeerContext(repoRoot = process.cwd()) {
   const peer = readPeerContext(repoRoot);
   const parts = [];
 
-  if (peer.tinfoil && isPlainObject(peer.tinfoil.counts)) {
-    const c = peer.tinfoil.counts;
+  if (peer.tinfoil && (isPlainObject(peer.tinfoil.counts) || typeof peer.tinfoil.posture === 'string')) {
+    const c = isPlainObject(peer.tinfoil.counts) ? peer.tinfoil.counts : {};
     parts.push(
       `Self(.tinfoil.json): posture=${sanitizeText(peer.tinfoil.posture || 'unknown', 16)} (${Number(c.critical) || 0}C/${Number(c.high) || 0}H, ${Number(c.dastVerified) || 0} DAST-verified)`
     );
   }
   if (peer.neckbeard) {
-    const b = peer.neckbeard.boundaries || {};
-    const extCount = b.external ? Object.values(b.external).flat().length : 0;
-    const intCount = b.internal ? Object.values(b.internal).flat().length : 0;
-    parts.push(`NeckBeard(.neckbeard.json): ${extCount} ext / ${intCount} int boundaries${peer.neckbeard.load ? `, load=${sanitizeText(peer.neckbeard.load, 24)}` : ''}`);
+    const b = isPlainObject(peer.neckbeard.boundaries) ? peer.neckbeard.boundaries : {};
+    const extCount = countBoundaryEntries(b.external);
+    const intCount = countBoundaryEntries(b.internal);
+    const loadVal = typeof peer.neckbeard.load === 'string' || typeof peer.neckbeard.load === 'number'
+      ? `, load=${sanitizeText(String(peer.neckbeard.load), 24)}`
+      : '';
+    parts.push(`NeckBeard(.neckbeard.json): ${extCount} ext / ${intCount} int boundaries${loadVal}`);
   }
   if (peer.edgelord) {
     const open = Number(peer.edgelord.openBreaches ?? peer.edgelord.openFaults ?? (Array.isArray(peer.edgelord.breaches) ? peer.edgelord.breaches.length : 0)) || 0;

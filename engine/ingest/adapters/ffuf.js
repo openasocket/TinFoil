@@ -7,14 +7,25 @@ const SENSITIVE_ENDPOINT_RE = /\/(?:\.env|\.git|admin|debug|actuator|swagger|gra
 
 function ingestFfufJsonText(rawText, options = {}) {
   const doc = parseBoundedJson(rawText, 'ffuf JSON report');
+  if (!doc || typeof doc !== 'object') {
+    throw new Error('Invalid ffuf JSON report: expected JSON object');
+  }
   const results = Array.isArray(doc.results) ? doc.results : [];
   const findings = [];
+  const minLength = typeof options.minLength === 'number' ? options.minLength : -1;
+  const excludeLengths = Array.isArray(options.excludeLengths) ? new Set(options.excludeLengths.map(Number)) : null;
+  const excludeStatuses = Array.isArray(options.excludeStatuses) ? new Set(options.excludeStatuses.map(Number)) : null;
 
   for (const r of results) {
     if (findings.length >= MAX_FINDINGS) break;
     if (!r || typeof r !== 'object') continue;
     const status = Number(r.status) || 0;
     if (status < 200 || status >= 400) continue;
+    if (excludeStatuses && excludeStatuses.has(status)) continue;
+    const contentLength = Number(r.length) || 0;
+    if (minLength >= 0 && contentLength < minLength) continue;
+    if (excludeLengths && excludeLengths.has(contentLength)) continue;
+
     const url = String(r.url || '');
     const isSensitive = SENSITIVE_ENDPOINT_RE.test(url);
     findings.push(buildCanonicalFinding({
@@ -25,7 +36,7 @@ function ingestFfufJsonText(rawText, options = {}) {
       location: { route: url, method: 'GET' },
       tools: ['ffuf'],
       evidence: {
-        summary: `HTTP ${status}, content-length ${Number(r.length) || 0}, words ${Number(r.words) || 0}`,
+        summary: `HTTP ${status}, content-length ${contentLength}, words ${Number(r.words) || 0}`,
         rawRef: options.rawRef || '',
       },
       remediation: { rootFix: 'Remove or gate administrative/debug/internal endpoints behind server-side authentication and authorization.' },

@@ -19,9 +19,15 @@
         "timeout": 10
       }
     ],
+    "beforeShellExecution": [
+      {
+        "command": "node \"${CURSOR_PLUGIN_ROOT}/hooks/cursor-adapter.js\" beforeShellExecution",
+        "timeout": 10
+      }
+    ],
     "preToolUse": [
       {
-        "matcher": "Write|Edit|MultiEdit|StrReplace|Shell|Bash",
+        "matcher": "Write|Edit|MultiEdit|StrReplace|NotebookEdit|apply_patch|write_file|edit_file|delete_file|remove_file|rename_file|move_file|search_replace|Shell|Bash|run_terminal_cmd",
         "command": "node \"${CURSOR_PLUGIN_ROOT}/hooks/cursor-adapter.js\" preToolUse",
         "timeout": 10
       }

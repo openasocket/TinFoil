@@ -38,7 +38,14 @@
     "scripts/",
     "skills/"
   ],
-  "pi": "./pi-extension/index.js",
+  "pi": {
+    "extensions": [
+      "./pi-extension/index.js"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
   "bin": {
     "tinfoil": "./engine/cli.js",
     "tinfoil-sync": "./scripts/install-all.js"

@@ -16,33 +16,46 @@ const {
 } = require('./lib');
 const { formatPeerContext } = require('./peer-bridge');
 
+function buildSubagentContext(input = {}, env = process.env) {
+  const safeInput = input || {};
+  const safeEnv = env || process.env;
+  if (safeEnv.TINFOIL_SUBAGENTS === '0') return '';
+
+  const sid = safeInput.session_id || safeInput.sessionId || '';
+  const cwd = safeInput.cwd || process.cwd();
+  const ensembleInfo = detectCrewEnsemble('tinfoil', cwd, safeEnv);
+
+  if (_act.isSubagentUtilityOrSibling('tinfoil', safeInput, ensembleInfo)) return '';
+  const selfSub = _act.isSubagentTargetingSelf('tinfoil', safeInput);
+  const actRes = _act.resolveActivation('tinfoil', sid, safeEnv, {
+    personaStateDir: stateDir(safeEnv),
+    defaultLevelFn: defaultLevel,
+  });
+  if (actRes.mode === 'off') return '';
+  if (!selfSub && !actRes.active) return '';
+
+  const mode = decideSubagentInjection('tinfoil', safeInput, ensembleInfo, safeEnv);
+  if (!selfSub && mode === 'skip') return '';
+
+  const level = actRes.active ? actRes.level : (defaultLevel(safeEnv) !== 'off' ? defaultLevel(safeEnv) : 'full');
+  const persona = _act.resolveSessionPersona('tinfoil', sid, safeEnv, defaultAlterEgo);
+  let text = formatEnsembleRules(rules(level, persona), ensembleInfo);
+  try {
+    const peerCtx = formatPeerContext(cwd);
+    if (peerCtx) text += '\n\n' + peerCtx;
+  } catch { /* best-effort */ }
+
+  return text;
+}
+
+module.exports = {
+  buildSubagentContext,
+};
+
 if (require.main === module) {
   (async () => {
-    if (process.env.TINFOIL_SUBAGENTS === '0') return;
     const input = await readInput();
-    const sid = input.session_id || input.sessionId || '';
-    const cwd = input.cwd || process.cwd();
-    const ensembleInfo = detectCrewEnsemble('tinfoil', cwd, process.env);
-
-    if (_act.isSubagentUtilityOrSibling('tinfoil', input, ensembleInfo)) return;
-    const selfSub = _act.isSubagentTargetingSelf('tinfoil', input);
-    const actRes = _act.resolveActivation('tinfoil', sid, process.env, {
-      personaStateDir: stateDir(process.env),
-      defaultLevelFn: defaultLevel,
-    });
-    if (!selfSub && !actRes.active) return;
-
-    const mode = decideSubagentInjection('tinfoil', input, ensembleInfo, process.env);
-    if (!selfSub && mode === 'skip') return;
-
-    const level = actRes.active ? actRes.level : (defaultLevel(process.env) !== 'off' ? defaultLevel(process.env) : 'full');
-    const persona = _act.resolveSessionPersona('tinfoil', sid, process.env, defaultAlterEgo);
-    let text = formatEnsembleRules(rules(level, persona), ensembleInfo);
-    try {
-      const peerCtx = formatPeerContext(cwd);
-      if (peerCtx) text += '\n\n' + peerCtx;
-    } catch { /* best-effort */ }
-
-    emitContext('SubagentStart', text);
+    const text = buildSubagentContext(input, process.env);
+    if (text) emitContext('SubagentStart', text);
   })().finally(() => setTimeout(() => process.exit(0), 0));
 }

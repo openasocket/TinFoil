@@ -47,6 +47,9 @@ function parseCommand(rawPrompt) {
   const rest = (rootMatch[1] || '').trim();
   if (!rest) return { type: 'status' };
 
+  const wholeEgo = normalizeAlterEgo(rest);
+  if (wholeEgo) return { type: 'alter-ego', persona: wholeEgo };
+
   const tokens = rest.split(/\s+/);
   const first = tokens[0].toLowerCase();
 
@@ -56,8 +59,6 @@ function parseCommand(rawPrompt) {
     if (first === 'off' || first === 'disable') return { type: 'disable' };
     const lvl = normalizeLevel(first);
     if (lvl) return lvl === 'off' ? { type: 'disable' } : { type: 'enable', level: lvl };
-    const ego = normalizeAlterEgo(first);
-    if (ego) return { type: 'alter-ego', persona: ego };
   }
 
   return { type: 'one-shot', prompt: rest };
@@ -107,7 +108,9 @@ function handlePromptEvent(input = {}, env = process.env) {
       ].join('\n');
     }
     if (cmd.type === 'one-shot' || cmd.type === 'skill') {
-      const lvl = defaultLevel(env) !== 'off' ? defaultLevel(env) : 'full';
+      const curAct = _act.resolveActivation('tinfoil', sessionId, env, { personaStateDir: sDir, defaultLevelFn: defaultLevel });
+      const fallback = defaultLevel(env) !== 'off' ? defaultLevel(env) : 'full';
+      const lvl = curAct.active && curAct.level && curAct.level !== 'off' ? curAct.level : fallback;
       _act.writePersonaSessionState('tinfoil', sessionId, { oneShot: true, oneShotLevel: lvl }, env);
       const ensembleInfo = detectCrewEnsemble('tinfoil', cwd, env);
       const ctx = buildFullTinfoilContext(input, env, ensembleInfo, lvl);

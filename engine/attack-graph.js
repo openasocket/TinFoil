@@ -18,14 +18,14 @@
 const fs = require('fs');
 const path = require('path');
 const {
-  assertNoAncestorSymlinks,
+  assertJsonDepth,
   assertNotSymlinkIfExists,
   isPlainObject,
   readRegularFileBounded,
   resolveContainedPath,
   writeAtomicNoFollow,
 } = require('../lib/fs-safe');
-const { normalizeRepoRelPath, sanitizeText } = require('../lib/censor');
+const { normalizeRepoRelPath, redactEvidence, sanitizeText } = require('../lib/censor');
 const { readPeerContext } = require('../hooks/peer-bridge');
 
 const MAX_GRAPH_JSON_BYTES = 24 * 1024 * 1024; // 24 MiB
@@ -34,6 +34,7 @@ const MAX_FILES_SCANNED = 600;
 const MAX_DEPTH = 8;
 const MAX_PATHS = 500;
 const MAX_NODES = 8000;
+const MAX_BFS_EXPANSIONS = 4000;
 
 const SKIP_DIRS = new Set([
   '.git', 'node_modules', 'target', 'dist', 'build', 'out', 'coverage', '.next', '.nuxt',
@@ -53,19 +54,34 @@ const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests?|spec|fixtures|mocks)\/|\.(?:te
 // ---------------------------------------------------------------------------
 
 const ENTRY_PATTERNS = Object.freeze([
-  // Express / Fastify / Hono / Koa / Sinatra HTTP routes
+  // Express / Fastify / Hono / Koa HTTP routes
   { kind: 'http-in', re: /\b(?:app|router|server|fastify|hono|api)\s*\.\s*(get|post|put|patch|delete|all|use)\s*\(\s*['"`]([^'"`\r\n]{1,120})['"`]/gi },
   // Next.js / Web Standard route handlers
   { kind: 'http-in', re: /\bexport\s+(?:async\s+)?function\s+(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s*\(/g },
   // Python FastAPI / Flask decorators
-  { kind: 'http-in', re: /@(?:app|router|bp|blueprint)\s*\.\s*(get|post|put|patch|delete|route)\s*\(\s*['"]([^'"\r\n]{1,120})['"]/gi },
-  // Go net/http / Gin / Echo / Fiber
-  { kind: 'http-in', re: /\b(?:http\.HandleFunc|mux\.HandleFunc|r\.(?:GET|POST|PUT|PATCH|DELETE)|e\.(?:GET|POST|PUT|PATCH|DELETE))\s*\(\s*["`]([^"`\r\n]{1,120})["`]/g },
-  // Rust Axum / Actix / Tauri commands
-  { kind: 'http-in', re: /#\[\s*(?:get|post|put|patch|delete)\s*\(\s*"([^"\r\n]{1,120})"\s*\)\s*\]/gi },
-  { kind: 'ipc-in', re: /#\[\s*tauri::command(?:\([^)]*\))?\s*\]/g },
-  // Java Spring / JAX-RS
-  { kind: 'http-in', re: /@(?:GetMapping|PostMapping|PutMapping|PatchMapping|DeleteMapping|RequestMapping)\s*\(\s*(?:value\s*=\s*)?"([^"\r\n]{1,120})"/g },
+  { kind: 'http-in', exts: ['.py'], re: /@(?:app|router|bp|blueprint)\s*\.\s*(get|post|put|patch|delete|route)\s*\(\s*['"]([^'"\r\n]{1,120})['"]/gi },
+  // Go net/http
+  { kind: 'http-in', exts: ['.go'], re: /\b(?:http|mux)\.(?:HandleFunc|Handle)\s*\(\s*["`]([^"`\r\n]{1,120})["`]/g },
+  // Go Gin / Echo / Fiber
+  { kind: 'http-in', exts: ['.go'], re: /\b[A-Za-z_][\w]*\.(GET|POST|PUT|PATCH|DELETE|Any|Handle)\s*\(\s*["`]([^"`\r\n]{1,120})["`]/g },
+  // Rust Actix-web attribute macros
+  { kind: 'http-in', exts: ['.rs'], re: /#\[\s*(?:[A-Za-z_]\w*::)?(get|post|put|patch|delete)\s*\(\s*"([^"\r\n]{1,120})"\s*\)\s*\]/gi },
+  // Rust Axum Router::route("/path", get(handler))
+  { kind: 'http-in', exts: ['.rs'], methodGroup: 2, routeGroup: 1, re: /\.\s*route\s*\(\s*"([^"\r\n]{1,120})"\s*,\s*(?:[A-Za-z_]\w*::)?(get|post|put|patch|delete|any)\s*\(/gi },
+  // Rust Tauri IPC commands
+  { kind: 'ipc-in', exts: ['.rs'], re: /#\[\s*tauri::command(?:\([^)]*\))?\s*\]/g },
+  // Java / Kotlin Spring MVC & JAX-RS
+  { kind: 'http-in', exts: ['.java', '.kt'], re: /@(Get|Post|Put|Patch|Delete|Request)Mapping\s*\(\s*(?:(?:value|path)\s*=\s*)?"([^"\r\n]{1,120})"/g },
+  { kind: 'http-in', exts: ['.java', '.kt'], re: /@Path\s*\(\s*"([^"\r\n]{1,120})"\s*\)/g },
+  // Ruby Sinatra / Rails routes & Rails controllers
+  { kind: 'http-in', exts: ['.rb'], re: /^\s*(get|post|put|patch|delete)\s*(?:\(\s*|\s+)['"]([^'"\r\n]{1,120})['"]/gim },
+  { kind: 'http-in', exts: ['.rb'], isControllerClass: true, re: /^\s*class\s+([A-Za-z_]\w*Controller)\s*<\s*(?:ApplicationController|ActionController::\w+)/gm },
+  // PHP Laravel/Symfony routes & HTTP superglobals
+  { kind: 'http-in', exts: ['.php'], re: /\bRoute::(get|post|put|patch|delete|any)\s*\(\s*['"]([^'"\r\n]{1,120})['"]/gi },
+  { kind: 'http-in', exts: ['.php'], re: /\$_(GET|POST|REQUEST|COOKIE|FILES)\s*\[/g },
+  // C# ASP.NET Core attributes & Minimal APIs
+  { kind: 'http-in', exts: ['.cs'], re: /\[\s*Http(Get|Post|Put|Patch|Delete)(?:\s*\(\s*"([^"\r\n]{0,120})"\s*\))?\s*\]/gi },
+  { kind: 'http-in', exts: ['.cs'], re: /\b(?:app|group|routes)\s*\.\s*Map(Get|Post|Put|Patch|Delete)\s*\(\s*"([^"\r\n]{1,120})"/gi },
   // Webhooks / CLI / GraphQL
   { kind: 'webhook-in', re: /\b(?:webhook|stripe-signature|x-hub-signature|svix-signature)\b/i },
   { kind: 'cli-in', re: /\b(?:process\.argv|argparse\.ArgumentParser|click\.command|clap::Parser|flag\.Parse)\b/ },
@@ -81,8 +97,8 @@ const GUARD_PATTERNS = Object.freeze([
 ]);
 
 const SINK_PATTERNS = Object.freeze([
-  { sink: 'sql', cwe: 'CWE-89', weight: 95, re: /\b(?:db\.query|pool\.query|client\.query|sequelize\.query|knex\.raw|\$queryRaw|execute\s*\([^)]*(?:SELECT|INSERT|UPDATE|DELETE)|cursor\.execute|prepare\s*\([^)]*\+|SELECT\s+.+\s+FROM\s+[^\n]*[\+${])/i },
-  { sink: 'proc', cwe: 'CWE-78', weight: 95, re: /\b(?:child_process|exec\s*\(|execSync\s*\(|spawn\s*\(|spawnSync\s*\(|os\.system|subprocess\.(?:Popen|run|call)|Runtime\.getRuntime\(\)\.exec|Command::new|eval\s*\(|new\s+Function\s*\()/ },
+  { sink: 'sql', cwe: 'CWE-89', weight: 95, re: /\b(?:db\.query|tx\.query|db\.exec\s*\(|tx\.exec\s*\(|pool\.query|client\.query|sequelize\.query|knex\.raw|\$queryRaw|execute\s*\([^)]*(?:SELECT|INSERT|UPDATE|DELETE)|executeQuery\s*\(|executeUpdate\s*\(|prepareStatement\s*\(|jdbcTemplate\.(?:query|execute|update)\s*\(|cursor\.execute|find_by_sql|connection\.execute|mysqli_query|mysql_query|pg_query|SqlCommand|ExecuteReader|ExecuteNonQuery|ExecuteScalar|FromSqlRaw|ExecuteSqlRaw|sqlx::query|prepare\s*\([^)]*\+|SELECT\s+.+\s+FROM\s+[^\n]*[\+\$#])|->query\s*\(/i },
+  { sink: 'proc', cwe: 'CWE-78', weight: 95, re: /\b(?:child_process|exec\s*\(|execSync\s*\(|spawn\s*\(|spawnSync\s*\(|os\.system|subprocess\.(?:Popen|run|call)|exec\.Command(?:Context)?\s*\(|Runtime(?:\.getRuntime\(\))?\.exec\s*\(|ProcessBuilder\s*\(|Process\.Start\s*\(|Command::new|IO\.popen\s*\(|shell_exec\s*\(|passthru\s*\(|proc_open\s*\(|eval\s*\(|new\s+Function\s*\()|(?:^|[^.\w])system\s*(?:\(|["'`])/ },
   { sink: 'fs', cwe: 'CWE-22', weight: 80, re: /\b(?:fs\.(?:readFile|writeFile|appendFile|unlink|rm|rename|createReadStream|createWriteStream|open)(?:Sync)?|os\.Open|os\.ReadFile|os\.WriteFile|std::fs::(?:read|write|remove)|open\s*\([^)]*['"][rwa])/ },
   { sink: 'http-out', cwe: 'CWE-918', weight: 85, re: /\b(?:fetch\s*\(|axios(?:\.[a-z]+)?\s*\(|http\.request|https\.request|got\s*\(|requests\.(?:get|post|put|delete|request)|urllib\.request|reqwest::|http\.Get\s*\()/ },
   { sink: 'serde', cwe: 'CWE-502', weight: 85, re: /\b(?:pickle\.loads?|yaml\.load\s*\(|unserialize\s*\(|ObjectInputStream|Marshal\.load|DOMParser|xml2js|parseFromString)\b/ },
@@ -173,6 +189,16 @@ function extractFunctions(content, ext) {
     patterns.push(/^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_][\w]*)\s*\(/);
   } else if (ext === '.rs') {
     patterns.push(/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][\w]*)\s*[<(]/);
+  } else if (ext === '.java') {
+    patterns.push(/^\s*(?:(?:public|private|protected|static|final|synchronized|abstract|native|default)\s+)+(?:<[^>]{1,64}>\s+)?[A-Za-z_][\w.<>\[\]?]*(?:<[^<>]{1,64}>)?\s+([A-Za-z_][\w]*)\s*\(/);
+  } else if (ext === '.kt') {
+    patterns.push(/^\s*(?:(?:public|private|protected|internal|override|open|final|suspend|inline|tailrec)\s+)*fun\s+(?:<[^>]{1,64}>\s+)?(?:[A-Za-z_][\w.<>?]*\.)?([A-Za-z_][\w]*)\s*\(/);
+  } else if (ext === '.rb') {
+    patterns.push(/^\s*def\s+(?:self\.)?([A-Za-z_][\w?!]*)\b/);
+  } else if (ext === '.php') {
+    patterns.push(/^\s*(?:(?:public|private|protected|static|final|abstract)\s+)*function\s+&?\s*([A-Za-z_][\w]*)\s*\(/);
+  } else if (ext === '.cs') {
+    patterns.push(/^\s*(?:(?:public|private|protected|internal|static|virtual|override|async|sealed|extern|new|partial)\s+)+[A-Za-z_][\w.<>\[\]?]*(?:<[^<>]{1,64}>)?\s+([A-Za-z_][\w]*)\s*(?:<[^<>]{1,64}>)?\s*\(/);
   } else {
     patterns.push(/^\s*(?:public|private|protected|static|async|def|func|function)\s+(?:[A-Za-z0-9_<>\[\]]+\s+)?([A-Za-z_][\w]*)\s*\(/);
   }
@@ -195,44 +221,88 @@ function extractFunctions(content, ext) {
   return fns;
 }
 
+const IMPORT_RESOLVE_EXTS = ['.js', '.ts', '.mjs', '.cjs', '.jsx', '.tsx', '.py', '.go', '.rs', '.rb', '.php', '.java', '.kt', '.cs'];
+
 function resolveImportToRepoFile(rawSpec, fromRelFile, allFilesSet) {
-  if (!rawSpec || !rawSpec.startsWith('.')) return '';
-  const baseDir = path.posix.dirname(fromRelFile);
-  const joined = path.posix.normalize(path.posix.join(baseDir, rawSpec));
-  if (allFilesSet.has(joined)) return joined;
-  for (const ext of ['.js', '.ts', '.mjs', '.cjs', '.jsx', '.tsx', '.py', '.go', '.rs']) {
-    if (allFilesSet.has(joined + ext)) return joined + ext;
-    if (allFilesSet.has(`${joined}/index${ext}`)) return `${joined}/index${ext}`;
+  if (!rawSpec || typeof rawSpec !== 'string') return '';
+  const candidates = [];
+  if (rawSpec.startsWith('.')) {
+    const baseDir = path.posix.dirname(fromRelFile);
+    candidates.push(path.posix.normalize(path.posix.join(baseDir, rawSpec)));
+  } else if (!rawSpec.startsWith('/')) {
+    const clean = path.posix.normalize(rawSpec.replace(/\\/g, '/'));
+    if (!clean.startsWith('..')) {
+      candidates.push(clean);
+      const topDir = fromRelFile.split('/')[0];
+      if (topDir && topDir !== fromRelFile) {
+        candidates.push(path.posix.normalize(path.posix.join(topDir, clean)));
+      }
+    }
+  }
+  for (const joined of candidates) {
+    if (allFilesSet.has(joined)) return joined;
+    for (const ext of IMPORT_RESOLVE_EXTS) {
+      if (allFilesSet.has(joined + ext)) return joined + ext;
+      if (allFilesSet.has(`${joined}/index${ext}`)) return `${joined}/index${ext}`;
+    }
   }
   return '';
 }
 
 function extractImports(content, relFile, allFilesSet) {
   const targets = new Set();
+  const tryAdd = (spec) => {
+    const resolved = resolveImportToRepoFile(spec, relFile, allFilesSet);
+    if (resolved && resolved !== relFile) targets.add(resolved);
+  };
+
   const patterns = [
     /\brequire\s*\(\s*['"]([^'"\r\n]+)['"]\s*\)/g,
     /\bimport\s+(?:[^'"]+\s+from\s+)?['"]([^'"\r\n]+)['"]/g,
     /\bexport\s+[^'"]+\s+from\s+['"]([^'"\r\n]+)['"]/g,
-    /^\s*from\s+(\.+[A-Za-z0-9_.]*)\s+import\b/gm,
+    /\brequire_relative\s*\(?\s*['"]([^'"\r\n]+)['"]/g,
+    /\b(?:require|require_once|include|include_once)\s*(?:\(\s*)?(?:__DIR__\s*\.\s*)?['"]\/?([^'"\r\n]+)['"]/g,
   ];
   for (const re of patterns) {
     let m;
     while ((m = re.exec(content)) !== null) {
       let spec = m[1];
-      if (spec.startsWith('.') && !spec.includes('/')) {
-        // Python relative dotted import like `from .orders import ...`
-        spec = './' + spec.replace(/^\.+/, '').replace(/\./g, '/');
+      if (re.source.includes('require_relative') || re.source.includes('include_once')) {
+        if (!spec.startsWith('.')) spec = `./${spec}`;
       }
-      const resolved = resolveImportToRepoFile(spec, relFile, allFilesSet);
-      if (resolved && resolved !== relFile) targets.add(resolved);
+      tryAdd(spec);
     }
   }
+
+  // Python `from <module> import <names>` (handles `.mod`, `..pkg.mod`, `from . import mod`, and `from pkg.mod import fn`)
+  const pyFromRe = /^\s*from\s+(\.*[A-Za-z0-9_.]*)\s+import\s+([A-Za-z0-9_,\s*]+)/gm;
+  let pm;
+  while ((pm = pyFromRe.exec(content)) !== null) {
+    const rawMod = pm[1];
+    const importedNames = pm[2];
+    const dotMatch = rawMod.match(/^(\.+)(.*)$/);
+    if (dotMatch) {
+      const dots = dotMatch[1].length;
+      const prefix = dots === 1 ? './' : '../'.repeat(dots - 1);
+      const rest = dotMatch[2].replace(/\./g, '/');
+      if (rest) {
+        tryAdd(prefix + rest);
+      } else {
+        for (const name of importedNames.split(',').map((s) => s.trim().split(/\s+/)[0]).filter(Boolean)) {
+          if (name !== '*') tryAdd(prefix + name);
+        }
+      }
+    } else if (rawMod) {
+      tryAdd(rawMod.replace(/\./g, '/'));
+    }
+  }
+
   return [...targets];
 }
 
 function extractCallsFromSnippet(snippet) {
   const calls = new Set();
-  const re = /\b([A-Za-z_$][\w$]{2,48})\s*\(/g;
+  const re = /\b([A-Za-z_$][\w$]{0,48})\s*\(/g;
   let m;
   while ((m = re.exec(snippet)) !== null) {
     const name = m[1];
@@ -241,23 +311,67 @@ function extractCallsFromSnippet(snippet) {
   return [...calls];
 }
 
+function escapeRegexLiteral(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeHttpMethod(raw) {
+  const up = String(raw || '').trim().toUpperCase();
+  if (['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'ALL', 'USE', 'ANY'].includes(up)) {
+    return up;
+  }
+  return 'HTTP';
+}
+
 function analyzeFileSecuritySignals(content, relFile) {
   const entries = [];
+  const entrySeen = new Set();
   const guards = new Set();
   const sinks = [];
   const sinkSeen = new Set();
+  const ext = path.posix.extname(relFile).toLowerCase();
 
   for (const ep of ENTRY_PATTERNS) {
+    if (ep.exts && !ep.exts.includes(ext)) continue;
     const flags = ep.re.flags.includes('g') ? ep.re.flags : `${ep.re.flags}g`;
     const re = new RegExp(ep.re.source, flags);
     let m;
     while ((m = re.exec(content)) !== null) {
       const lineNum = content.slice(0, m.index).split(/\r?\n/).length;
       if (ep.kind === 'http-in') {
-        const hasMethodAndRoute = m[2] !== undefined;
-        const method = hasMethodAndRoute ? String(m[1]).toUpperCase() : (['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].includes(String(m[1]).toUpperCase()) ? String(m[1]).toUpperCase() : 'HTTP');
-        const route = hasMethodAndRoute ? m[2] : (m[1] && m[1].startsWith('/') ? m[1] : `/${path.posix.basename(relFile, path.posix.extname(relFile))}`);
-        entries.push({ kind: ep.kind, method, route: sanitizeText(route, 120), line: lineNum });
+        let rawMethod = '';
+        let rawRoute = '';
+        if (ep.methodGroup || ep.routeGroup) {
+          rawMethod = ep.methodGroup ? m[ep.methodGroup] : '';
+          rawRoute = ep.routeGroup ? m[ep.routeGroup] : '';
+        } else if (m[2] !== undefined) {
+          rawMethod = m[1];
+          rawRoute = m[2];
+        } else {
+          const g1 = String(m[1] || '');
+          const up = g1.toUpperCase();
+          if (['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'REQUEST', 'COOKIE', 'FILES'].includes(up)) {
+            rawMethod = up;
+          } else if (g1.startsWith('/')) {
+            rawRoute = g1;
+          }
+        }
+        const method = normalizeHttpMethod(rawMethod);
+        let route = rawRoute ? String(rawRoute).trim() : '';
+        if (route && !route.startsWith('/')) route = `/${route}`;
+        if (!route) route = `/${path.posix.basename(relFile, path.posix.extname(relFile))}`;
+        const cleanRoute = sanitizeText(redactEvidence(route).text, 120);
+        const dedupKey = `${ep.kind}:${method}:${cleanRoute}:${lineNum}`;
+        if (!entrySeen.has(dedupKey)) {
+          entrySeen.add(dedupKey);
+          entries.push({
+            kind: ep.kind,
+            method,
+            route: cleanRoute,
+            line: lineNum,
+            isControllerClass: Boolean(ep.isControllerClass),
+          });
+        }
       } else {
         entries.push({ kind: ep.kind, method: ep.kind.toUpperCase(), route: `/${relFile}`, line: lineNum });
         break;
@@ -290,57 +404,89 @@ function analyzeFileSecuritySignals(content, relFile) {
 // Data Source 1: RustyGraphify Optional Ingestion (read-only, RT-GATE-01 safe)
 // ---------------------------------------------------------------------------
 
-function loadRustyGraphify(canonRoot) {
+function loadRustyGraphifyWithReason(canonRoot) {
+  let info;
   try {
-    const info = resolveContainedPath(canonRoot, 'rustygraphify-out/graph.json', 'rustygraphify-out/graph.json');
-    const st = assertNotSymlinkIfExists(info.absPath, 'rustygraphify-out/graph.json');
-    if (!st || !st.isFile()) return null;
-    const raw = readRegularFileBounded(info.absPath, MAX_GRAPH_JSON_BYTES, 'rustygraphify-out/graph.json', canonRoot);
-    const doc = JSON.parse(raw);
-    if (!isPlainObject(doc) || !Array.isArray(doc.nodes)) return null;
-
-    const rawEdges = Array.isArray(doc.edges) ? doc.edges : (Array.isArray(doc.links) ? doc.links : []);
-    const nodeByRawId = new Map();
-    const nodes = [];
-
-    for (const n of doc.nodes.slice(0, MAX_NODES)) {
-      if (!isPlainObject(n) || typeof n.id !== 'string') continue;
-      const relFile = toRepoRelPath(n.source_file || '', canonRoot) ||
-        toRepoRelPath(n.id.replace(/^v\d+:/, '').split('::')[0], canonRoot);
-      if (!relFile || TEST_FILE_RE.test(relFile)) continue;
-
-      const isSymbol = n.id.includes('::');
-      const symbolName = isSymbol
-        ? sanitizeText(n.label || n.id.split('::').pop().split(':').pop(), 80)
-        : '';
-      const cleanId = isSymbol ? `${relFile}::${symbolName}` : relFile;
-      const node = {
-        id: cleanId,
-        file: relFile,
-        symbol: symbolName,
-        kind: isSymbol ? 'function' : 'file',
-        line: Number(n.line) || 0,
-        source: 'rustygraphify',
-      };
-      nodeByRawId.set(n.id, node);
-      nodes.push(node);
-    }
-
-    const edges = [];
-    for (const e of rawEdges) {
-      if (!isPlainObject(e)) continue;
-      const src = nodeByRawId.get(e.source);
-      const dst = nodeByRawId.get(e.target);
-      if (!src || !dst || src.id === dst.id) continue;
-      const rel = String(e.relation || 'calls').toLowerCase();
-      if (!['calls', 'imports', 'contains', 'inherits', 'references', 'uses'].includes(rel)) continue;
-      edges.push({ from: src.id, to: dst.id, relation: rel, source: 'rustygraphify' });
-    }
-
-    return { nodes, edges, nodeCount: nodes.length, edgeCount: edges.length };
-  } catch {
-    return null;
+    info = resolveContainedPath(canonRoot, 'rustygraphify-out/graph.json', 'rustygraphify-out/graph.json');
+  } catch (err) {
+    const msg = String(err && err.message || '');
+    if (/symlink/i.test(msg)) return { graph: null, reason: 'symlink rejected' };
+    return { graph: null, reason: 'path rejected' };
   }
+
+  let st;
+  try {
+    st = assertNotSymlinkIfExists(info.absPath, 'rustygraphify-out/graph.json');
+  } catch {
+    return { graph: null, reason: 'symlink rejected' };
+  }
+  if (!st) return { graph: null, reason: 'absent' };
+  if (!st.isFile()) return { graph: null, reason: 'non-regular file rejected' };
+
+  let raw;
+  try {
+    raw = readRegularFileBounded(info.absPath, MAX_GRAPH_JSON_BYTES, 'rustygraphify-out/graph.json', canonRoot);
+  } catch (err) {
+    const msg = String(err && err.message || '');
+    if (/exceeds max size/i.test(msg)) return { graph: null, reason: 'exceeds 24 MiB limit' };
+    if (/symlink/i.test(msg)) return { graph: null, reason: 'symlink rejected' };
+    return { graph: null, reason: 'unreadable' };
+  }
+
+  let doc;
+  try {
+    doc = JSON.parse(raw);
+    assertJsonDepth(doc, 32);
+  } catch {
+    return { graph: null, reason: 'corrupt or overly deep JSON' };
+  }
+  if (!isPlainObject(doc) || !Array.isArray(doc.nodes)) {
+    return { graph: null, reason: 'invalid schema' };
+  }
+
+  const rawEdges = Array.isArray(doc.edges) ? doc.edges : (Array.isArray(doc.links) ? doc.links : []);
+  const nodeByRawId = new Map();
+  const nodes = [];
+
+  for (const n of doc.nodes.slice(0, MAX_NODES)) {
+    if (!isPlainObject(n) || typeof n.id !== 'string') continue;
+    const relFile = toRepoRelPath(n.source_file || '', canonRoot) ||
+      toRepoRelPath(n.id.replace(/^v\d+:/, '').split('::')[0], canonRoot);
+    if (!relFile || TEST_FILE_RE.test(relFile)) continue;
+
+    const isSymbol = n.id.includes('::');
+    const symbolName = isSymbol
+      ? sanitizeText(n.label || n.id.split('::').pop().split(':').pop(), 80)
+      : '';
+    const cleanId = isSymbol ? `${relFile}::${symbolName}` : relFile;
+    const node = {
+      id: cleanId,
+      file: relFile,
+      symbol: symbolName,
+      kind: isSymbol ? 'function' : 'file',
+      line: Number(n.line) || 0,
+      source: 'rustygraphify',
+    };
+    nodeByRawId.set(n.id, node);
+    nodes.push(node);
+  }
+
+  const edges = [];
+  for (const e of rawEdges) {
+    if (!isPlainObject(e)) continue;
+    const src = nodeByRawId.get(e.source);
+    const dst = nodeByRawId.get(e.target);
+    if (!src || !dst || src.id === dst.id) continue;
+    const rel = String(e.relation || 'calls').toLowerCase();
+    if (!['calls', 'imports', 'contains', 'inherits', 'references', 'uses'].includes(rel)) continue;
+    edges.push({ from: src.id, to: dst.id, relation: rel, source: 'rustygraphify' });
+  }
+
+  return { graph: { nodes, edges, nodeCount: nodes.length, edgeCount: edges.length }, reason: null };
+}
+
+function loadRustyGraphify(canonRoot) {
+  return loadRustyGraphifyWithReason(canonRoot).graph;
 }
 
 // ---------------------------------------------------------------------------
@@ -353,12 +499,20 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
   const maxPaths = Math.min(Math.max(1, Number(options.maxPaths) || MAX_PATHS), 2000);
 
   const peer = readPeerContext(canonRoot);
-  const rusty = options.skipRustyGraphify ? null : loadRustyGraphify(canonRoot);
+  const rustyLoad = options.skipRustyGraphify
+    ? { graph: null, reason: 'skipped' }
+    : loadRustyGraphifyWithReason(canonRoot);
+  const rusty = rustyLoad.graph;
 
   const dataSourcesUsed = [];
   const gapsFilled = [];
-  if (rusty) dataSourcesUsed.push(`rustygraphify-out/graph.json (${rusty.nodeCount} nodes, ${rusty.edgeCount} edges)`);
-  else gapsFilled.push('rustygraphify-out/graph.json absent -> built call/import graph via zero-dep multi-language fallback analyzer');
+  if (rusty) {
+    dataSourcesUsed.push(`rustygraphify-out/graph.json (${rusty.nodeCount} nodes, ${rusty.edgeCount} edges)`);
+  } else if (rustyLoad.reason === 'absent' || rustyLoad.reason === 'skipped') {
+    gapsFilled.push('rustygraphify-out/graph.json absent -> built call/import graph via zero-dep multi-language fallback analyzer');
+  } else {
+    gapsFilled.push(`rustygraphify-out/graph.json rejected (${rustyLoad.reason}) -> built call/import graph via zero-dep multi-language fallback analyzer`);
+  }
 
   if (peer.neckbeard) dataSourcesUsed.push('.neckbeard.json (boundaries & architecture flows)');
   else gapsFilled.push('.neckbeard.json absent -> inferred external ingress & internal sinks directly from source');
@@ -397,6 +551,7 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
         sinks: [],
         prismRisk: 0,
         neckbeardBridge: false,
+        edgelordBreach: false,
       });
     }
     const n = nodeMap.get(id);
@@ -476,8 +631,23 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
         }
       }
       // Associate any route handler referencing this function name or declared right above it
+      const fnNameRe = new RegExp(`\\b${escapeRegexLiteral(fn.name)}\\b`);
+      const nextFnLine = i + 1 < fns.length ? fns[i + 1].line : Infinity;
+      const prevFnLine = i > 0 ? fns[i - 1].line : 0;
       for (const ep of signals.entries) {
-        if ((ep.line >= fn.line - 3 && ep.line <= nextLine) || new RegExp(`\\b${fn.name}\\b`).test(lines[ep.line - 1] || '')) {
+        const epText = lines[ep.line - 1] || '';
+        const isDecoratorLine = /^\s*(?:@|#\[|\[Http)/.test(epText);
+        const isDecoratorAboveNext = i + 1 < fns.length &&
+          ep.line < nextFnLine &&
+          ep.line >= nextFnLine - 3 &&
+          isDecoratorLine;
+        const isDecoratorAboveThis = ep.line < fn.line &&
+          ep.line >= fn.line - 3 &&
+          ep.line > prevFnLine &&
+          isDecoratorLine;
+        const isInsideThisBody = ep.line >= fn.line && ep.line <= nextLine && !isDecoratorAboveNext;
+        const isRailsControllerAction = Boolean(ep.isControllerClass) && ep.line < fn.line;
+        if (isDecoratorAboveThis || isInsideThisBody || isRailsControllerAction || fnNameRe.test(epText)) {
           fnNode.entries.push(ep);
           fnNode.roles.add('ENTRY');
         }
@@ -541,6 +711,25 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
     collect(b.internal, nbIntFiles);
   }
 
+  // 4b. Collect open .edgelord.json breach files & routes for risk boosting
+  const edgelordBreachFiles = new Set();
+  const edgelordBreachRoutes = new Set();
+  if (peer.edgelord && isPlainObject(peer.edgelord)) {
+    const rawBreaches = Array.isArray(peer.edgelord.breaches)
+      ? peer.edgelord.breaches
+      : (Array.isArray(peer.edgelord.faults) ? peer.edgelord.faults : []);
+    for (const bItem of rawBreaches) {
+      if (!isPlainObject(bItem)) continue;
+      const st = String(bItem.status || 'open').toLowerCase();
+      if (st === 'closed' || st === 'resolved' || st === 'fixed') continue;
+      const bf = normalizeRepoRelPath(bItem.file || bItem.path || '');
+      if (bf) edgelordBreachFiles.add(bf);
+      if (typeof bItem.route === 'string' && bItem.route.trim().startsWith('/')) {
+        edgelordBreachRoutes.add(sanitizeText(bItem.route, 120));
+      }
+    }
+  }
+
   for (const node of nodeMap.values()) {
     if (nbExtFiles.has(node.file)) {
       node.roles.add('ENTRY');
@@ -554,15 +743,24 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
     if (peer.vibesRiskByFile instanceof Map && peer.vibesRiskByFile.has(node.file)) {
       node.prismRisk = peer.vibesRiskByFile.get(node.file);
     }
+    if (edgelordBreachFiles.has(node.file)) {
+      node.edgelordBreach = true;
+    }
   }
 
   // 5. Bounded BFS/DFS from every ENTRY node to every reachable SINK node
-  const entryNodes = [...nodeMap.values()].filter((n) => n.roles.has('ENTRY'));
+  const entryNodes = [...nodeMap.values()]
+    .filter((n) => n.roles.has('ENTRY'))
+    .sort((a, b) => (a.id < b.id ? -1 : (a.id > b.id ? 1 : 0)));
   const paths = [];
   const pathDedup = new Set();
 
   for (const start of entryNodes) {
     if (paths.length >= maxPaths) break;
+
+    const startGuardsKey = [...start.guards].sort().join(',');
+    const seenStates = new Set([`${start.id}|${startGuardsKey}`]);
+    let expansions = 0;
 
     const queue = [{
       nodeId: start.id,
@@ -570,8 +768,9 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
       guards: new Set(start.guards),
     }];
 
-    while (queue.length > 0 && paths.length < maxPaths) {
+    while (queue.length > 0 && paths.length < maxPaths && expansions < MAX_BFS_EXPANSIONS) {
       const cur = queue.shift();
+      expansions += 1;
       const curNode = nodeMap.get(cur.nodeId);
       if (!curNode) continue;
 
@@ -588,6 +787,8 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
           const entryInfo = start.entries[0] || { kind: 'ingress', method: 'HTTP', route: `/${start.file}`, line: start.line || 1 };
           const maxPrism = Math.max(...cur.chain.map((id) => (nodeMap.get(id) && nodeMap.get(id).prismRisk) || 0));
           const crossesBridge = cur.chain.some((id) => nodeMap.get(id) && nodeMap.get(id).neckbeardBridge);
+          const edgelordBreach = cur.chain.some((id) => nodeMap.get(id) && nodeMap.get(id).edgelordBreach) ||
+            edgelordBreachRoutes.has(entryInfo.route);
 
           const riskScore = Math.min(
             100,
@@ -595,7 +796,8 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
               sk.weight * 0.65 +
               (unguarded ? 20 : 0) +
               (crossesBridge ? 10 : 0) +
-              (maxPrism >= 0.6 ? 10 : 0)
+              (maxPrism >= 0.6 ? 10 : 0) +
+              (edgelordBreach ? 15 : 0)
             )
           );
 
@@ -616,6 +818,7 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
             guardsOnPath: guardsArr,
             unguarded,
             crossesBridge,
+            edgelordBreach,
             prismRisk: Math.round(maxPrism * 100) / 100,
             riskScore,
           });
@@ -626,12 +829,16 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
       if (cur.chain.length > maxDepth) continue;
       const neighbors = adj.get(cur.nodeId);
       if (!neighbors) continue;
-      for (const nextId of neighbors.keys()) {
+      const sortedNeighbors = [...neighbors.keys()].sort();
+      for (const nextId of sortedNeighbors) {
         if (cur.chain.includes(nextId)) continue; // cycle-safe
         const nextNode = nodeMap.get(nextId);
         if (!nextNode) continue;
         const nextGuards = new Set(cur.guards);
         for (const g of nextNode.guards) nextGuards.add(g);
+        const stateKey = `${nextId}|${[...nextGuards].sort().join(',')}`;
+        if (seenStates.has(stateKey)) continue;
+        seenStates.add(stateKey);
         queue.push({
           nodeId: nextId,
           chain: [...cur.chain, nextId],
@@ -677,8 +884,8 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
   }
   const dastTargets = [...dastMap.values()].sort((a, b) => b.maxRiskScore - a.maxRiskScore);
 
-  // Build quick file-level reachability index for engine/correlate.js
-  const reachableByFile = {};
+  // Build quick file-level reachability index for engine/correlate.js (null-prototype to prevent prototype collisions)
+  const reachableByFile = Object.create(null);
   for (const p of paths) {
     for (const nodeId of p.chain) {
       const f = nodeId.split('::')[0];
@@ -731,6 +938,17 @@ function mermaidNodeId(raw, idxMap) {
   return idxMap.get(raw);
 }
 
+function sanitizeMermaidLabel(input, maxLen = 52) {
+  const cleaned = sanitizeText(input, maxLen * 2)
+    .replace(/["`]/g, "'")
+    .replace(/%{2,}/g, ' ')
+    .replace(/[\[\]{}|<>#;]/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (!cleaned) return 'node';
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen).trimEnd() : cleaned;
+}
+
 function renderAttackGraphMermaid(attackSurface, maxRenderedPaths = 15) {
   const paths = (attackSurface && Array.isArray(attackSurface.attackPaths))
     ? attackSurface.attackPaths.slice(0, maxRenderedPaths)
@@ -749,7 +967,7 @@ function renderAttackGraphMermaid(attackSurface, maxRenderedPaths = 15) {
     const id = mermaidNodeId(key, idxMap);
     if (declared.has(id)) return id;
     declared.add(id);
-    const safe = sanitizeText(label, 52).replace(/"/g, "'");
+    const safe = sanitizeMermaidLabel(label, 52);
     if (shape === 'entry') lines.push(`  ${id}(["ENTRY: ${safe}"])`);
     else if (shape === 'sink') lines.push(`  ${id}[["SINK: ${safe}"]]`);
     else lines.push(`  ${id}["${safe}"]`);
@@ -768,11 +986,12 @@ function renderAttackGraphMermaid(attackSurface, maxRenderedPaths = 15) {
         isLast ? `${hop} (${p.sink}/${p.cwe})` : hop,
         isLast ? 'sink' : 'rect'
       );
-      const label = isLast ? (p.unguarded ? 'UNGUARDED' : `guarded:${p.guardsOnPath.join(',')}`) : 'calls';
-      const edgeKey = `${prevId}->${curId}:${label}`;
+      const label = isLast ? (p.unguarded ? 'UNGUARDED' : `guarded:${(p.guardsOnPath || []).join(',')}`) : 'calls';
+      const safeEdgeLabel = sanitizeMermaidLabel(label, 32);
+      const edgeKey = `${prevId}->${curId}:${safeEdgeLabel}`;
       if (!edgeSet.has(edgeKey)) {
         edgeSet.add(edgeKey);
-        lines.push(`  ${prevId} -->|${sanitizeText(label, 32)}| ${curId}`);
+        lines.push(`  ${prevId} -->|${safeEdgeLabel}| ${curId}`);
       }
       prevId = curId;
     }

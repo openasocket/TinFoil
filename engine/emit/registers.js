@@ -5,6 +5,7 @@ const {
   checkCrewStoreJson,
   escapeCsvCell,
   normalizeRepoRelPath,
+  redactEvidence,
   sanitizeText,
 } = require('../../lib/censor');
 const { summarizeCounts } = require('../correlate');
@@ -27,6 +28,13 @@ const CSV_HEADERS = [
   'RootFix',
 ];
 
+function redactCsvText(val) {
+  return String(val ?? '')
+    .split(/\r?\n/)
+    .map((line) => redactEvidence(line).text)
+    .join(' ');
+}
+
 function emitFindingsCsv(findings = []) {
   const rows = [CSV_HEADERS.join(',')];
   for (const f of findings) {
@@ -39,14 +47,14 @@ function emitFindingsCsv(findings = []) {
       f.verification,
       (f.cwe || []).join('; '),
       (f.owasp || []).join('; '),
-      f.title,
+      redactCsvText(f.title || ''),
       loc.file || '',
       loc.line || '',
-      loc.route || '',
+      redactCsvText(loc.route || ''),
       loc.sink || '',
       loc.isBridge ? 'yes' : 'no',
       (f.tools || []).join('; '),
-      (f.remediation && f.remediation.rootFix) || '',
+      redactCsvText((f.remediation && f.remediation.rootFix) || ''),
     ].map(escapeCsvCell);
     rows.push(cells.join(','));
   }
@@ -105,17 +113,17 @@ function buildCensoredTinfoilStore({
     const relFile = normalizeRepoRelPath(loc.file || '');
     return {
       id: sanitizeText(f.id, 40),
-      cwe: Array.isArray(f.cwe) ? f.cwe.slice(0, 8) : [],
-      owasp: Array.isArray(f.owasp) ? f.owasp.slice(0, 4) : [],
+      cwe: Array.isArray(f.cwe) ? f.cwe.slice(0, 8).map((c) => sanitizeText(c, 32)).filter(Boolean) : [],
+      owasp: Array.isArray(f.owasp) ? f.owasp.slice(0, 4).map((o) => sanitizeText(o, 80)).filter(Boolean) : [],
       cvss: Number((f.cvss && f.cvss.score) || 0),
-      severity: f.severity === 'info' ? 'low' : f.severity,
-      status: f.status,
-      verification: f.verification,
+      severity: !f.severity || f.severity === 'info' ? 'low' : f.severity,
+      status: f.status || 'open',
+      verification: f.verification || 'static-only',
       ...(relFile ? { file: relFile } : {}),
       ...(loc.line > 0 ? { line: Number(loc.line) } : {}),
       sink: sanitizeText(loc.sink || 'app', 40),
       bridge: Boolean(loc.isBridge),
-      tools: Array.isArray(f.tools) ? f.tools.slice(0, 8) : [],
+      tools: Array.isArray(f.tools) ? f.tools.slice(0, 8).map((t) => sanitizeText(t, 48).toLowerCase()).filter(Boolean) : [],
       artifactRef: artifacts.sarif,
     };
   });

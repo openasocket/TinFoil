@@ -23,6 +23,7 @@ const MAX_SCOPE_BYTES = 256 * 1024;
 const MAX_ATTESTATION_BYTES = 256 * 1024;
 const MAX_EXPIRY_DAYS = 7;
 const MAX_EXPIRY_MS = MAX_EXPIRY_DAYS * 24 * 60 * 60 * 1000;
+const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
 const ALLOWED_MODES = new Set(['passive', 'active-safe', 'active-full']);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const BLOCKED_HOSTNAMES = new Set([
@@ -40,11 +41,8 @@ function sha256Hex(str) {
   return crypto.createHash('sha256').update(String(str), 'utf8').digest('hex');
 }
 
-function isLoopbackHost(hostname) {
-  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (LOOPBACK_HOSTS.has(h)) return true;
-  if (/^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(h)) return true;
-  return false;
+function normalizeHostname(hostname) {
+  return String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
 }
 
 function parseIpv4Octets(ip) {
@@ -60,18 +58,58 @@ function parseIpv4Octets(ip) {
   return nums;
 }
 
+function parseIpv6Hextets(rawIp) {
+  let ip = String(rawIp || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!ip || !net.isIPv6(ip)) return null;
+
+  // Convert trailing dotted-quad IPv4 (e.g. ::ffff:169.254.169.254) into two 16-bit hextets
+  const lastColon = ip.lastIndexOf(':');
+  if (lastColon !== -1 && ip.slice(lastColon + 1).includes('.')) {
+    const octets = parseIpv4Octets(ip.slice(lastColon + 1));
+    if (!octets) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    ip = `${ip.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+
+  const halves = ip.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null;
+
+  const full = [...left, ...Array(missing).fill('0'), ...right];
+  if (full.length !== 8) return null;
+
+  const hextets = [];
+  for (const part of full) {
+    if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+    hextets.push(parseInt(part, 16));
+  }
+  return hextets;
+}
+
+function hextetsToIpv4(hi, lo) {
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
+function isLoopbackHost(hostname) {
+  const h = normalizeHostname(hostname);
+  if (!h) return false;
+  if (LOOPBACK_HOSTS.has(h)) return true;
+  const cls = classifyIpAddress(h);
+  return cls.loopback === true;
+}
+
 function classifyIpAddress(rawIp) {
   const ip = String(rawIp || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!ip) return { kind: 'invalid', blocked: true, reason: 'empty IP address' };
 
-  // Handle IPv4-mapped IPv6 addresses (e.g. ::ffff:169.254.169.254)
-  if (ip.startsWith('::ffff:')) {
-    const v4Part = ip.slice('::ffff:'.length);
-    if (net.isIPv4(v4Part)) return classifyIpAddress(v4Part);
-  }
-
   if (net.isIPv4(ip)) {
-    const [a, b] = parseIpv4Octets(ip);
+    const octets = parseIpv4Octets(ip);
+    if (!octets) return { kind: 'invalid', blocked: true, reason: `invalid IPv4 (${ip})` };
+    const [a, b] = octets;
     if (a === 0) return { kind: 'unspecified', blocked: true, reason: `blocked unspecified IPv4 (${ip})` };
     if (a === 127) return { kind: 'loopback', blocked: false, loopback: true };
     if (a === 169 && b === 254) {
@@ -88,17 +126,54 @@ function classifyIpAddress(rawIp) {
   }
 
   if (net.isIPv6(ip)) {
-    if (ip === '::1') return { kind: 'loopback', blocked: false, loopback: true };
-    if (ip === '::' || ip === '0:0:0:0:0:0:0:0') {
+    const h = parseIpv6Hextets(ip);
+    if (!h) return { kind: 'invalid', blocked: true, reason: `invalid IPv6 (${ip})` };
+
+    const prefixZero = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0;
+    // :: (all zeros)
+    if (prefixZero && h[5] === 0 && h[6] === 0 && h[7] === 0) {
       return { kind: 'unspecified', blocked: true, reason: `blocked unspecified IPv6 (${ip})` };
     }
-    if (ip === 'fd00:ec2::254' || ip.startsWith('fe80:') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb')) {
+    // ::1 (loopback)
+    if (prefixZero && h[5] === 0 && h[6] === 0 && h[7] === 1) {
+      return { kind: 'loopback', blocked: false, loopback: true };
+    }
+    // IPv4-mapped IPv6 (::ffff:0:0/96, both dotted-quad and WHATWG URL hex form ::ffff:a9fe:a9fe)
+    if (prefixZero && h[5] === 0xffff) {
+      return classifyIpAddress(hextetsToIpv4(h[6], h[7]));
+    }
+    // IPv4-translated IPv6 (::ffff:0:0:0/96)
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0) {
+      return classifyIpAddress(hextetsToIpv4(h[6], h[7]));
+    }
+    // Deprecated IPv4-compatible IPv6 (::/96 excluding :: and ::1)
+    if (prefixZero && h[5] === 0) {
+      return classifyIpAddress(hextetsToIpv4(h[6], h[7]));
+    }
+    // NAT64 well-known prefix (64:ff9b::/96)
+    if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+      return classifyIpAddress(hextetsToIpv4(h[6], h[7]));
+    }
+    // NAT64 local-use prefix (64:ff9b:1::/48, RFC 8215)
+    if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0x0001) {
+      const embedded = classifyIpAddress(hextetsToIpv4(h[6], h[7]));
+      if (embedded.blocked || embedded.loopback) return embedded;
+      return { kind: 'nat64-local-v6', blocked: false, privateNetwork: true };
+    }
+    // AWS EC2 IPv6 IMDS (fd00:ec2::254)
+    if (h[0] === 0xfd00 && h[1] === 0x0ec2 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0 && h[6] === 0 && h[7] === 0x0254) {
       return { kind: 'metadata-link-local-v6', blocked: true, reason: `blocked IPv6 metadata/link-local (${ip})` };
     }
-    if (ip.startsWith('ff')) {
+    // Link-local (fe80::/10)
+    if ((h[0] & 0xffc0) === 0xfe80) {
+      return { kind: 'metadata-link-local-v6', blocked: true, reason: `blocked IPv6 metadata/link-local (${ip})` };
+    }
+    // Multicast (ff00::/8)
+    if ((h[0] & 0xff00) === 0xff00) {
       return { kind: 'multicast-v6', blocked: true, reason: `blocked IPv6 multicast (${ip})` };
     }
-    if (ip.startsWith('fc') || ip.startsWith('fd')) {
+    // Unique local address (fc00::/7)
+    if ((h[0] & 0xfe00) === 0xfc00) {
       return { kind: 'ula-v6', blocked: false, privateNetwork: true };
     }
     return { kind: 'public-ipv6', blocked: false };
@@ -134,7 +209,7 @@ function validateOriginUrl(rawOrigin, allowPrivateNetwork = false) {
     throw new Error(`Origin must not include a path (${parsed.pathname})`);
   }
 
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const host = normalizeHostname(parsed.hostname);
   if (!host || host.includes('*') || BLOCKED_HOSTNAMES.has(host)) {
     throw new Error(`Blocked target hostname: ${sanitizeText(host, 80)}`);
   }
@@ -438,8 +513,27 @@ function verifyAttestation({
   if (att.maxRps !== scope.maxRps || att.maxDurationMinutes !== scope.maxDurationMinutes) {
     throw new Error('Attestation rate/duration caps do not match scope config');
   }
+  if (JSON.stringify(att.excludedPaths || []) !== JSON.stringify(scope.excludedPaths || [])) {
+    throw new Error('Attestation excludedPaths does not match scope excludedPaths');
+  }
+  if (att.expiresAtUtc !== scope.expiresAtUtc) {
+    throw new Error('Attestation expiresAtUtc does not match scope expiresAtUtc');
+  }
+  const approvedMs = Date.parse(att.approvedAtUtc);
+  if (!att.approvedAtUtc || !Number.isFinite(approvedMs) || !String(att.approvedAtUtc).endsWith('Z')) {
+    const err = new Error('Invalid or missing approvedAtUtc in DAST authorization attestation');
+    err.code = 'INVALID_ATTESTATION_TIME';
+    err.exitCode = 2;
+    throw err;
+  }
+  if (approvedMs > nowMs + MAX_CLOCK_SKEW_MS) {
+    const err = new Error(`DAST authorization attestation approvedAtUtc (${att.approvedAtUtc}) exceeds allowed clock skew`);
+    err.code = 'CLOCK_SKEW_ATTESTATION';
+    err.exitCode = 2;
+    throw err;
+  }
   const expiresMs = Date.parse(att.expiresAtUtc);
-  if (!Number.isFinite(expiresMs) || nowMs >= expiresMs) {
+  if (!Number.isFinite(expiresMs) || approvedMs >= expiresMs || nowMs >= expiresMs) {
     const err = new Error(`DAST authorization attestation expired at ${att.expiresAtUtc}`);
     err.code = 'EXPIRED_ATTESTATION';
     err.exitCode = 2;
@@ -475,7 +569,7 @@ function checkResolvedAddresses(addresses, allowPrivateNetwork) {
 }
 
 async function verifyDnsRebindingGuard(hostname, allowPrivateNetwork, lookupFn = defaultDnsLookupAll) {
-  const cleanHost = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const cleanHost = normalizeHostname(hostname);
   if (BLOCKED_HOSTNAMES.has(cleanHost)) {
     throw new Error(`Blocked cloud metadata hostname: ${cleanHost}`);
   }
@@ -491,14 +585,107 @@ async function verifyDnsRebindingGuard(hostname, allowPrivateNetwork, lookupFn =
   return first;
 }
 
+function safeDecodePath(pathname) {
+  try {
+    return decodeURIComponent(pathname);
+  } catch {
+    return pathname;
+  }
+}
+
 function isExcludedPath(pathname, excludedPaths = []) {
-  const norm = String(pathname || '/');
+  const raw = String(pathname || '/');
+  const candidates = new Set([
+    raw,
+    raw.replace(/\/{2,}/g, '/'),
+    safeDecodePath(raw).replace(/\/{2,}/g, '/'),
+  ]);
   for (const prefix of excludedPaths) {
-    if (norm === prefix || norm.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`)) {
-      return true;
+    const normPrefix = String(prefix || '').replace(/\/{2,}/g, '/');
+    if (!normPrefix) continue;
+    const slashPrefix = normPrefix.endsWith('/') ? normPrefix : `${normPrefix}/`;
+    for (const c of candidates) {
+      if (c === normPrefix || c.startsWith(slashPrefix)) {
+        return true;
+      }
     }
   }
   return false;
+}
+
+function validateRedirectTarget(auth, locationHeader, currentUrl = null) {
+  if (!auth || auth.authorized !== true || !auth.origin) {
+    const err = new Error('Cannot validate redirect without an active DAST authorization context');
+    err.code = 'OUT_OF_SCOPE_REDIRECT';
+    err.exitCode = 2;
+    throw err;
+  }
+  const rawLoc = String(locationHeader || '').trim();
+  if (!rawLoc) {
+    const err = new Error('Empty redirect Location header rejected');
+    err.code = 'OUT_OF_SCOPE_REDIRECT';
+    err.exitCode = 2;
+    throw err;
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawLoc, currentUrl || auth.targetUrl || auth.origin);
+  } catch {
+    const err = new Error(`Invalid redirect target URL: ${sanitizeText(rawLoc, 80)}`);
+    err.code = 'OUT_OF_SCOPE_REDIRECT';
+    err.exitCode = 2;
+    throw err;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    const err = new Error(`Disallowed redirect protocol: ${parsed.protocol}`);
+    err.code = 'OUT_OF_SCOPE_REDIRECT';
+    err.exitCode = 2;
+    throw err;
+  }
+  if (parsed.username || parsed.password) {
+    const err = new Error('Redirect target must not include embedded credentials');
+    err.code = 'OUT_OF_SCOPE_REDIRECT';
+    err.exitCode = 2;
+    throw err;
+  }
+  const host = normalizeHostname(parsed.hostname);
+  if (!host || BLOCKED_HOSTNAMES.has(host)) {
+    const err = new Error(`Redirect to blocked hostname rejected: ${sanitizeText(host, 80)}`);
+    err.code = 'OUT_OF_SCOPE_REDIRECT';
+    err.exitCode = 2;
+    throw err;
+  }
+  const ipClass = classifyIpAddress(host);
+  if (ipClass.blocked) {
+    const err = new Error(`Redirect to blocked IP rejected: ${ipClass.reason}`);
+    err.code = 'OUT_OF_SCOPE_REDIRECT';
+    err.exitCode = 2;
+    throw err;
+  }
+
+  const allowedOrigins = auth.tier === 'remote-attested' && auth.attestation && Array.isArray(auth.attestation.allowedOrigins)
+    ? auth.attestation.allowedOrigins
+    : [auth.origin];
+
+  if (!allowedOrigins.includes(parsed.origin)) {
+    const err = new Error(`Out-of-scope redirect from ${auth.origin} to ${parsed.origin} rejected`);
+    err.code = 'OUT_OF_SCOPE_REDIRECT';
+    err.exitCode = 2;
+    throw err;
+  }
+  if (auth.tier === 'loopback' && !isLoopbackHost(host)) {
+    const err = new Error(`Loopback session cannot redirect to non-loopback host (${host})`);
+    err.code = 'OUT_OF_SCOPE_REDIRECT';
+    err.exitCode = 2;
+    throw err;
+  }
+  if (isExcludedPath(parsed.pathname, auth.excludedPaths || [])) {
+    const err = new Error(`Redirect target path ${parsed.pathname} is blocked by excludedPaths`);
+    err.code = 'OUT_OF_SCOPE_REDIRECT';
+    err.exitCode = 2;
+    throw err;
+  }
+  return parsed.href;
 }
 
 async function assertDastAuthorized(targetUrl, options = {}) {
@@ -525,8 +712,14 @@ async function assertDastAuthorized(targetUrl, options = {}) {
     throw new Error('DAST target URL must not include embedded credentials');
   }
 
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const host = normalizeHostname(parsed.hostname);
   if (isLoopbackHost(host)) {
+    const loopbackExcluded = Array.isArray(options.excludedPaths) ? options.excludedPaths : [];
+    if (isExcludedPath(parsed.pathname, loopbackExcluded)) {
+      const err = new Error(`Target path ${parsed.pathname} is blocked by excludedPaths`);
+      err.exitCode = 2;
+      throw err;
+    }
     return {
       authorized: true,
       tier: 'loopback',
@@ -535,7 +728,7 @@ async function assertDastAuthorized(targetUrl, options = {}) {
       mode: options.mode || 'active-safe',
       maxRps: Math.min(Math.max(1, Number(options.maxRps) || 10), 50),
       maxDurationMinutes: Math.min(Math.max(1, Number(options.maxDurationMinutes) || 30), 120),
-      excludedPaths: Array.isArray(options.excludedPaths) ? options.excludedPaths : [],
+      excludedPaths: loopbackExcluded,
       ephemeralRuntime: {
         portBase: env.CREW_PORT_BASE || null,
         dbPath: env.CREW_DB_PATH || null,
@@ -543,6 +736,18 @@ async function assertDastAuthorized(targetUrl, options = {}) {
       },
       attestation: null,
     };
+  }
+
+  if (!host || BLOCKED_HOSTNAMES.has(host)) {
+    const err = new Error(`Blocked cloud metadata / forbidden hostname: ${sanitizeText(host, 80)}`);
+    err.exitCode = 2;
+    throw err;
+  }
+  const hostIpClass = classifyIpAddress(host);
+  if (hostIpClass.blocked) {
+    const err = new Error(hostIpClass.reason);
+    err.exitCode = 2;
+    throw err;
   }
 
   // Non-loopback Tier B: hard-fail unless scope config + valid attestation + DNS rebinding check all pass.
@@ -607,6 +812,7 @@ module.exports = {
   MAX_SCOPE_BYTES,
   MAX_ATTESTATION_BYTES,
   MAX_EXPIRY_DAYS,
+  MAX_CLOCK_SKEW_MS,
   ALLOWED_MODES,
   DEFAULT_SCOPE_REL,
   DEFAULT_ATTESTATION_JSON_REL,
@@ -623,6 +829,7 @@ module.exports = {
   verifyAttestation,
   verifyDnsRebindingGuard,
   isExcludedPath,
+  validateRedirectTarget,
   assertDastAuthorized,
   getGitStamp,
 };

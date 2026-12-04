@@ -17,26 +17,33 @@ function formatHandoffItem(f, num, sarifRel) {
   const bridgeNote = loc.isBridge
     ? ` on an \`${(f.remediation && f.remediation.neckbeardBoundary) || `[ext]->[int:${loc.sink || 'app'}]`}\` bridge`
     : '';
-  const cleanSummary = sanitizeText(redactEvidence((f.evidence && f.evidence.summary) || f.title).text, 280);
+  const safeTitle = redactEvidence(f.title || 'Security finding').text;
+  const cleanSummary = sanitizeText(redactEvidence((f.evidence && f.evidence.summary) || safeTitle).text, 280);
   const fixText = sanitizeText(
-    (f.remediation && f.remediation.rootFix) ||
-      'Apply strict server-side input validation, authorization, and parameterized APIs at the boundary.',
+    redactEvidence(
+      (f.remediation && f.remediation.rootFix) ||
+        'Apply strict server-side input validation, authorization, and parameterized APIs at the boundary.'
+    ).text,
     280
   );
   const testHint = (f.remediation && f.remediation.hostileTestHint)
-    ? ` Add hostile unit test: ${sanitizeText(f.remediation.hostileTestHint, 180)}.`
+    ? ` Add hostile unit test: ${sanitizeText(redactEvidence(f.remediation.hostileTestHint).text, 180)}.`
     : '';
   const skipRisk = f.severity === 'critical'
     ? 'Direct high-impact exploitability (arbitrary data access, RCE, or full auth bypass).'
     : (f.severity === 'high'
       ? 'Exploitable security boundary failure under adversarial input.'
       : 'Defense-in-depth weakness that increases blast radius if chained.');
+  const toolList = (Array.isArray(f.tools) && f.tools.length ? f.tools : ['scanner']).join(' + ');
+  const verVerb = (f.verification === 'dast-confirmed' || f.verification === 'sast-confirmed' || f.verification === 'test-confirmed')
+    ? 'Confirmed via'
+    : 'Flagged (static-only) via';
 
   return [
-    `${num}. ${sanitizeText(f.title, 140)} (\`${f.id}\`${cweTag}${cvssTag} · \`${f.verification}\`)`,
+    `${num}. ${sanitizeText(safeTitle, 140)} (\`${f.id}\`${cweTag}${cvssTag} · \`${f.verification || 'static-only'}\`)`,
     `- Location: \`${locStr}\``,
-    `- **What this is:** ${sanitizeText(f.title, 160)}${bridgeNote}.`,
-    `- **Problem:** Confirmed via ${(f.tools || ['scanner']).join(' + ')} (${cleanSummary}; see \`${sarifRel}\`).`,
+    `- **What this is:** ${sanitizeText(safeTitle, 160)}${bridgeNote}.`,
+    `- **Problem:** ${verVerb} ${toolList} (${cleanSummary}; see \`${sarifRel}\`).`,
     `- **Fix:** ${fixText}${testHint}`,
     `- **If we skip it:** ${skipRisk}`,
     '',

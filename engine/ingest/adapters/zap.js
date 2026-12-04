@@ -11,12 +11,13 @@ const {
 } = require('../common');
 
 function riskCodeToSeverity(riskcode) {
-  const code = String(riskcode || '').trim();
+  const code = String(riskcode ?? '').trim();
   if (code === '3') return 'high';
   if (code === '2') return 'medium';
   if (code === '1') return 'low';
   if (code === '0') return 'info';
-  return code;
+  const head = code.split(/\s+/)[0].toLowerCase();
+  return head || code;
 }
 
 function ingestZapText(rawText, options = {}) {
@@ -30,7 +31,7 @@ function ingestZapText(rawText, options = {}) {
       if (findings.length >= MAX_FINDINGS) break;
       const inner = item.inner;
       const title = extractXmlTagText(inner, 'name') || extractXmlTagText(inner, 'alert');
-      const riskcode = extractXmlTagText(inner, 'riskcode');
+      const riskcode = extractXmlTagText(inner, 'riskcode') || extractXmlTagText(inner, 'riskdesc');
       const cweid = extractXmlTagText(inner, 'cweid');
       const desc = extractXmlTagText(inner, 'desc');
       const solution = extractXmlTagText(inner, 'solution');
@@ -57,11 +58,19 @@ function ingestZapText(rawText, options = {}) {
   }
 
   const doc = parseBoundedJson(trimmed, 'OWASP ZAP JSON report');
-  const sites = Array.isArray(doc.site) ? doc.site : (Array.isArray(doc.sites) ? doc.sites : []);
+  if (!doc || typeof doc !== 'object') {
+    throw new Error('Invalid OWASP ZAP JSON report: expected JSON object');
+  }
+  let sites = [];
+  if (Array.isArray(doc.site)) sites = doc.site;
+  else if (Array.isArray(doc.sites)) sites = doc.sites;
+  else if (doc.site && typeof doc.site === 'object') sites = [doc.site];
+
   for (const site of sites) {
     const alerts = Array.isArray(site && site.alerts) ? site.alerts : [];
     for (const alert of alerts) {
       if (findings.length >= MAX_FINDINGS) break;
+      if (!alert || typeof alert !== 'object') continue;
       const instances = Array.isArray(alert.instances) && alert.instances.length > 0 ? alert.instances : [{}];
       const inst = instances[0] || {};
       const conf = Number(alert.confidence);

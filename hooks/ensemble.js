@@ -400,12 +400,13 @@ function detectCrewEnsemble(selfId = 'tinfoil', cwd = process.cwd(), env = proce
 }
 
 function shouldDeferSessionStart(ensembleInfo, env = process.env) {
+  if (!ensembleInfo) return false;
   const safeEnv = env || process.env;
   if (safeEnv.CREW_EAGER_LOAD === '1') return false;
   if (String(safeEnv.CREW_SOLO_PERSONA || safeEnv.CREW_ACTIVE_PERSONA || '').toLowerCase() === ensembleInfo.selfId) {
     return false;
   }
-  return Boolean(ensembleInfo && ensembleInfo.isEnsemble);
+  return Boolean(ensembleInfo.isEnsemble);
 }
 
 function formatEnsembleRosterIndex(ensembleInfo) {
@@ -438,7 +439,7 @@ function decideSubagentInjection(selfId, input, ensembleInfo, env = process.env)
   const safeEnv = env || process.env;
   const agentType = String((input && (input.agent_type || input.subagent_type || input.agent_name)) || '').toLowerCase();
   if (agentType.includes(selfId)) return 'full';
-  if (safeEnv.CREW_EAGER_LOAD === '1' || !ensembleInfo.isEnsemble) return 'full';
+  if (safeEnv.CREW_EAGER_LOAD === '1' || !ensembleInfo || !ensembleInfo.isEnsemble) return 'full';
   return 'skip';
 }
 

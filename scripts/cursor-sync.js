@@ -27,7 +27,8 @@ const CURSOR_EVENTS = [
   { event: 'sessionStart' },
   { event: 'subagentStart' },
   { event: 'beforeSubmitPrompt' },
-  { event: 'preToolUse', matcher: 'Write|Edit|MultiEdit|StrReplace|Shell|Bash' },
+  { event: 'beforeShellExecution' },
+  { event: 'preToolUse', matcher: 'Write|Edit|MultiEdit|StrReplace|NotebookEdit|apply_patch|write_file|edit_file|delete_file|remove_file|rename_file|move_file|search_replace|Shell|Bash|run_terminal_cmd' },
 ];
 
 function assertSafeAdapterPath(adapterPath) {

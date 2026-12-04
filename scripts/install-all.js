@@ -253,7 +253,7 @@ function getLatestCommitSha(env = process.env) {
 
 function mergeGrokEnabledPluginsToml(existingToml, pluginName = PLUGIN_ID) {
   const text = String(existingToml || '');
-  const sectionRe = /(\[plugins\][\s\S]*?enabled\s*=\s*\[)([\s\S]*?)(\])/;
+  const sectionRe = /(\[plugins\][^\r\n]*(?:\r?\n(?!\[)[^\r\n]*)*?\r?\n\s*enabled\s*=\s*\[)([\s\S]*?)(\])/;
   const m = text.match(sectionRe);
   if (m) {
     const inner = m[2];
@@ -262,8 +262,8 @@ function mergeGrokEnabledPluginsToml(existingToml, pluginName = PLUGIN_ID) {
     const nextInner = trimmed ? `${trimmed}, "${pluginName}"` : `"${pluginName}"`;
     return text.replace(sectionRe, `$1${nextInner}$3`);
   }
-  if (/\[plugins\]/.test(text)) {
-    return text.replace(/\[plugins\]/, `[plugins]\nenabled = ["${pluginName}"]`);
+  if (/^\[plugins\]\s*$/m.test(text)) {
+    return text.replace(/^\[plugins\]\s*$/m, `[plugins]\nenabled = ["${pluginName}"]`);
   }
   const block = `[plugins]\nenabled = ["${pluginName}"]\n`;
   return text.trim().length === 0 ? block : `${text.trimEnd()}\n\n${block}`;
@@ -523,9 +523,6 @@ function syncPi(bins, home, version, opts) {
   const destDir = path.join(piExtDir, PLUGIN_ID);
   assertNoAncestorSymlinks(destDir, 'Pi extension directory');
   copyTreeFiltered(ROOT, destDir, 'Pi extension directory');
-  if (piBin) {
-    runCliSafe(piBin, ['install', ROOT], opts.env);
-  }
   return { id: 'pi', harness: HARNESS_LABELS.pi, detected: true, synced: true, binary: piBin || destDir, action: `synced ~/.pi/agent/extensions/${PLUGIN_ID} -> v${version}` };
 }
 
@@ -672,7 +669,13 @@ function parseCliArgs(argv = []) {
     else if (arg === '--no-pull') { /* accepted for Crew install-crew.js compatibility */ }
     else if (arg === '--antigravity-skills') opts.antigravityMode = 'skills';
     else if (arg === '--antigravity-agents') opts.antigravityMode = 'agents';
-    else if (arg.startsWith('--antigravity-mode=')) opts.antigravityMode = arg.slice('--antigravity-mode='.length);
+    else if (arg.startsWith('--antigravity-mode=')) {
+      const modeVal = arg.slice('--antigravity-mode='.length).trim().toLowerCase();
+      if (modeVal !== 'skills' && modeVal !== 'agents') {
+        throw new Error(`Invalid --antigravity-mode "${modeVal}": expected "skills" or "agents"`);
+      }
+      opts.antigravityMode = modeVal;
+    }
     else if (arg === '--help' || arg === '-h') opts.help = true;
     else if (arg === '--harness' || arg === '--harnesses' || arg.startsWith('--harness=') || arg.startsWith('--harnesses=')) {
       const hasEq = arg.includes('=');
