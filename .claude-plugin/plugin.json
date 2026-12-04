@@ -1,0 +1,20 @@
+{
+  "name": "tinfoil",
+  "version": "0.1.0",
+  "description": "Formal AppSec, scoped DAST attestation, universal SAST/DAST correlation, and auditable SARIF/STRIDE/HTML/PDF security reports.",
+  "author": {
+    "name": "tinfoil contributors"
+  },
+  "keywords": [
+    "appsec",
+    "security",
+    "sast",
+    "dast",
+    "sarif",
+    "stride",
+    "crew"
+  ],
+  "hooks": [
+    "./hooks/claude-hooks.json"
+  ]
+}

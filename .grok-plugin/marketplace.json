@@ -1,0 +1,11 @@
+{
+  "name": "tinfoil",
+  "plugins": [
+    {
+      "name": "tinfoil",
+      "description": "Formal AppSec, scoped DAST attestation, universal SAST/DAST correlation, and auditable SARIF/STRIDE/HTML/PDF security reports.",
+      "source": "./",
+      "category": "security"
+    }
+  ]
+}

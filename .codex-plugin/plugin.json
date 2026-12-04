@@ -1,0 +1,6 @@
+{
+  "name": "tinfoil",
+  "version": "0.1.0",
+  "description": "Formal AppSec, scoped DAST attestation, universal SAST/DAST correlation, and auditable SARIF/STRIDE/HTML/PDF security reports.",
+  "skills": "./skills/"
+}

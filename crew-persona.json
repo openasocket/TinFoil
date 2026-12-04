@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "id": "tinfoil",
+  "handle": "TinFoil",
+  "version": "0.1.0",
+  "kind": "domaincraft",
+  "squad": "domaincraft",
+  "pipelinePriority": 200,
+  "storeFile": ".tinfoil.json",
+  "wireEnvelope": "[TINFOIL-AUDIT]",
+  "alterEgos": [
+    {
+      "id": "pete",
+      "name": "Paranoid Pete"
+    },
+    {
+      "id": "petra",
+      "name": "Paranoid Petra"
+    }
+  ],
+  "themePosture": "dark-only",
+  "gates": [
+    "Scoped & Attested",
+    "Verified, Not Noisy",
+    "Auditable Artifacts"
+  ],
+  "pushbackDomain": "Unattested remote DAST targets, unverified static-only scanner noise, missing SARIF/evidence provenance, unvalidated trust-boundary exposures",
+  "skills": [
+    "tinfoil",
+    "tinfoil-audit",
+    "tinfoil-dast",
+    "tinfoil-ingest",
+    "tinfoil-reverify",
+    "tinfoil-report",
+    "tinfoil-memory"
+  ],
+  "memoryNamespace": "memory/agents/tinfoil",
+  "enclaveAware": true,
+  "installerScript": "scripts/install-all.js",
+  "installerTargets": {
+    "schemaVersion": 1,
+    "flag": "--harness",
+    "format": "csv",
+    "harnesses": [
+      "claude",
+      "codex",
+      "copilot",
+      "cursor",
+      "grok",
+      "antigravity",
+      "gemini",
+      "pi",
+      "opencode"
+    ]
+  }
+}

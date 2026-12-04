@@ -1,0 +1,51 @@
+{
+  "name": "tinfoil",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Formal AppSec, SAST/DAST verification, universal scanner ingestion, and auditable security artifact generator (Paranoid Pete / Paranoid Petra) for the Crew Universe.",
+  "license": "AGPL-3.0-only",
+  "repository": "https://github.com/openasocket/TinFoil",
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "AGENTS.md",
+    "CLAUDE.md",
+    "CREW_PROTOCOL.md",
+    "INSTALL.md",
+    "LICENSE",
+    "README.md",
+    "SPEC.md",
+    "crew-persona.json",
+    "plugin.json",
+    "gemini-extension.json",
+    ".claude-plugin/",
+    ".codex-plugin/",
+    ".cursor-plugin/",
+    ".grok-plugin/",
+    ".github/plugin/",
+    ".github/copilot-instructions.md",
+    ".opencode/",
+    "agents/",
+    "assets/*.svg",
+    "assets/icons/*.svg",
+    "docs/",
+    "engine/",
+    "hooks/",
+    "lib/",
+    "pi-extension/",
+    "rules/",
+    "scripts/",
+    "skills/"
+  ],
+  "pi": "./pi-extension/index.js",
+  "bin": {
+    "tinfoil": "./engine/cli.js",
+    "tinfoil-sync": "./scripts/install-all.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "sync": "node scripts/install-all.js",
+    "install:all": "node scripts/install-all.js"
+  }
+}

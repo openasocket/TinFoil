@@ -1,0 +1,16 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "tinfoil",
+  "description": "Formal AppSec, scoped DAST attestation, universal SAST/DAST correlation, and auditable SARIF/STRIDE/HTML/PDF security reports.",
+  "owner": {
+    "name": "tinfoil contributors"
+  },
+  "plugins": [
+    {
+      "name": "tinfoil",
+      "description": "Formal AppSec, scoped DAST attestation, universal SAST/DAST correlation, and auditable SARIF/STRIDE/HTML/PDF security reports.",
+      "source": "./",
+      "category": "security"
+    }
+  ]
+}

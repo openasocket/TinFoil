@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Paranoid Pete Avatar Icon">
+  <rect width="128" height="128" rx="24" fill="#0b0e0c"/>
+  <rect x="4" y="4" width="120" height="120" rx="20" fill="none" stroke="#22d3ee" stroke-opacity="0.4" stroke-width="1.5"/>
+  <path d="M28 54 L46 24 L64 16 L82 24 L100 54 L90 59 L64 51 L38 59 Z" fill="#111714" stroke="#22d3ee" stroke-width="2.5" stroke-linejoin="round"/>
+  <path d="M46 24 L64 51 L82 24" fill="none" stroke="#22d3ee" stroke-opacity="0.6" stroke-width="1.5"/>
+  <circle cx="48" cy="72" r="12" fill="#0b0e0c" stroke="#e2f8fc" stroke-width="2.5"/>
+  <circle cx="80" cy="72" r="12" fill="#0b0e0c" stroke="#e2f8fc" stroke-width="2.5"/>
+  <line x1="60" y1="72" x2="68" y2="72" stroke="#e2f8fc" stroke-width="2.5"/>
+  <circle cx="51" cy="70" r="2.5" fill="#22d3ee"/>
+  <circle cx="83" cy="70" r="2.5" fill="#22d3ee"/>
+  <path d="M36 60 Q48 52 59 58" fill="none" stroke="#e2f8fc" stroke-width="2.2" stroke-linecap="round"/>
+  <path d="M53 95 L75 95" fill="none" stroke="#94a3b8" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M32 112 L48 96 L64 106 L80 96 L96 112" fill="none" stroke="#22d3ee" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,23 @@
+{
+  "name": "tinfoil",
+  "displayName": "TinFoil",
+  "version": "0.1.0",
+  "description": "Formal AppSec, scoped DAST attestation, universal SAST/DAST correlation, and auditable SARIF/STRIDE/HTML/PDF security reports.",
+  "author": {
+    "name": "tinfoil contributors"
+  },
+  "license": "AGPL-3.0-only",
+  "keywords": [
+    "appsec",
+    "security",
+    "sast",
+    "dast",
+    "sarif",
+    "stride",
+    "crew"
+  ],
+  "rules": "./rules",
+  "skills": "./skills",
+  "agents": "./agents",
+  "hooks": "./hooks/cursor-hooks.json"
+}

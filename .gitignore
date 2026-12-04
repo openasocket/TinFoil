@@ -1,0 +1,11 @@
+# Local raw DAST traces, scanner dumps, and remote target allow-lists (NEVER commit)
+.security-audit/raw/
+.security-audit/dast-scope.local.json
+.security-audit/*.local.json
+
+# OS / editor / tool artifacts
+.DS_Store
+node_modules/
+.sloptimize/
+.maestro/
+*.log
