@@ -37,25 +37,39 @@ const CWE_RE = /^CWE-(\d{1,5})$/i;
 
 function normalizeSeverity(raw, cvssScore = null) {
   const s = String(raw || '').trim().toLowerCase();
+  const hasCvss = typeof cvssScore === 'number' && Number.isFinite(cvssScore);
   if (s === 'critical' || s === 'crit' || s === '4') return 'critical';
   // SARIF uses coarse level="error" for both Critical and High; let CVSS >= 9.0 promote it to critical.
-  if (s === 'error' && typeof cvssScore === 'number' && Number.isFinite(cvssScore) && cvssScore >= 9.0) {
+  if (s === 'error' && hasCvss && cvssScore >= 9.0) {
     return 'critical';
   }
   if (s === 'high' || s === 'error' || s === '3') return 'high';
   if (s === 'medium' || s === 'moderate' || s === 'warning' || s === 'warn' || s === '2') {
-    if (s === 'warning' && typeof cvssScore === 'number' && Number.isFinite(cvssScore) && cvssScore >= 7.0) {
-      return cvssScore >= 9.0 ? 'critical' : 'high';
+    if (s === 'warning' && hasCvss) {
+      if (cvssScore >= 9.0) return 'critical';
+      if (cvssScore >= 7.0) return 'high';
+      if (cvssScore >= 4.0) return 'medium';
+      if (cvssScore > 0) return 'low';
+      return 'info';
     }
     return 'medium';
   }
   if (s === 'low' || s === '1') return 'low';
-  if (s === 'info' || s === 'informational' || s === 'note' || s === 'none' || s === '0') return 'info';
-  if (typeof cvssScore === 'number' && Number.isFinite(cvssScore)) {
+  if (s === 'info' || s === 'informational' || s === 'information' || s === 'note' || s === 'none' || s === '0') {
+    if (s === 'note' && hasCvss && cvssScore > 0) {
+      if (cvssScore >= 9.0) return 'critical';
+      if (cvssScore >= 7.0) return 'high';
+      if (cvssScore >= 4.0) return 'medium';
+      return 'low';
+    }
+    return 'info';
+  }
+  if (hasCvss) {
     if (cvssScore >= 9.0) return 'critical';
     if (cvssScore >= 7.0) return 'high';
     if (cvssScore >= 4.0) return 'medium';
     if (cvssScore > 0) return 'low';
+    return 'info';
   }
   return 'medium';
 }
@@ -78,7 +92,7 @@ function normalizeCweList(rawList) {
     const s = String(item || '').trim().toUpperCase();
     let norm = '';
     const m = s.match(/CWE[-_:\s]?(\d{1,5})/);
-    if (m) norm = `CWE-${Number(m[1])}`;
+    if (m && Number(m[1]) > 0) norm = `CWE-${Number(m[1])}`;
     else if (/^\d{1,5}$/.test(s) && Number(s) > 0) norm = `CWE-${Number(s)}`;
     if (norm && CWE_RE.test(norm) && !seen.has(norm)) {
       seen.add(norm);
@@ -159,7 +173,9 @@ function buildCanonicalFinding(raw = {}) {
   const owaspRaw = Array.isArray(raw.owasp) ? raw.owasp.map((x) => sanitizeText(x, 80)).filter(Boolean) : [];
   const owasp = owaspRaw.length ? owaspRaw : inferOwaspFromCwe(cwe);
 
-  const scoreRaw = raw.cvss && typeof raw.cvss === 'object' ? Number(raw.cvss.score) : Number(raw.cvssScore);
+  const rawScoreCandidate = (raw.cvss && typeof raw.cvss === 'object') ? raw.cvss.score : raw.cvssScore;
+  const hasScore = rawScoreCandidate !== undefined && rawScoreCandidate !== null && String(rawScoreCandidate).trim() !== '';
+  const scoreRaw = hasScore ? Number(rawScoreCandidate) : NaN;
   const severity = normalizeSeverity(raw.severity, Number.isFinite(scoreRaw) ? scoreRaw : null);
   const score = Number.isFinite(scoreRaw) && scoreRaw >= 0 && scoreRaw <= 10
     ? Math.round(scoreRaw * 10) / 10
@@ -169,13 +185,13 @@ function buildCanonicalFinding(raw = {}) {
   const file = normalizeRepoRelPath(loc.file || raw.file || '');
   const line = Math.max(0, Math.floor(Number(loc.line ?? raw.line) || 0));
   const endLine = Math.max(line, Math.floor(Number(loc.endLine ?? raw.endLine) || line));
-  const route = normalizeRoutePath(loc.route || raw.route || raw.url || '');
+  const route = sanitizeText(redactEvidence(normalizeRoutePath(loc.route || raw.route || raw.url || '')).text, 200);
   const method = sanitizeText(loc.method || raw.method || '', 16).toUpperCase();
-  const param = sanitizeText(loc.param || raw.param || '', 80);
+  const param = sanitizeText(redactEvidence(loc.param || raw.param || '').text, 80);
   const sink = inferSinkFromCwe(cwe, loc.sink || raw.sink || '');
   const isBridge = Boolean(loc.isBridge || raw.bridge);
 
-  const title = sanitizeText(raw.title || raw.ruleId || 'Security finding', 160) || 'Security finding';
+  const title = sanitizeText(redactEvidence(raw.title || raw.ruleId || 'Security finding').text, 160) || 'Security finding';
   const toolsArr = Array.isArray(raw.tools) ? raw.tools : (raw.tool ? [raw.tool] : ['unknown']);
   const tools = [...new Set(toolsArr.map((t) => sanitizeText(t, 48).toLowerCase()).filter(Boolean))].sort();
 
@@ -224,8 +240,8 @@ function buildCanonicalFinding(raw = {}) {
       redactionApplied: true,
     },
     remediation: {
-      rootFix: sanitizeText((raw.remediation && raw.remediation.rootFix) || raw.rootFix || '', 400),
-      hostileTestHint: sanitizeText((raw.remediation && raw.remediation.hostileTestHint) || raw.hostileTestHint || '', 300),
+      rootFix: sanitizeText(redactEvidence((raw.remediation && raw.remediation.rootFix) || raw.rootFix || '').text, 400),
+      hostileTestHint: sanitizeText(redactEvidence((raw.remediation && raw.remediation.hostileTestHint) || raw.hostileTestHint || '').text, 300),
       neckbeardBoundary: sanitizeText((raw.remediation && raw.remediation.neckbeardBoundary) || '', 120),
     },
   };
@@ -244,16 +260,21 @@ function buildCanonicalFinding(raw = {}) {
 // Fail-closed XML safety check: rejects DTDs, XXE entities, and entity-expansion bombs BEFORE parsing.
 const FORBIDDEN_XML_DECL_RE = /<!\s*(?:DOCTYPE|ENTITY)\b/i;
 
-function assertSafeXml(xmlText, label = 'XML scanner output') {
-  if (typeof xmlText !== 'string') {
+function assertBoundedText(rawText, label = 'scanner output') {
+  if (typeof rawText !== 'string') {
     throw new Error(`Invalid ${label}: expected UTF-8 string`);
   }
-  if (Buffer.byteLength(xmlText, 'utf8') > MAX_INGEST_BYTES) {
+  if (Buffer.byteLength(rawText, 'utf8') > MAX_INGEST_BYTES) {
     throw new Error(`${label} exceeds maximum size (${MAX_INGEST_BYTES} bytes)`);
   }
-  if (xmlText.includes('\0')) {
+  if (rawText.includes('\0')) {
     throw new Error(`${label} contains forbidden NUL bytes`);
   }
+  return rawText;
+}
+
+function assertSafeXml(xmlText, label = 'XML scanner output') {
+  assertBoundedText(xmlText, label);
   if (FORBIDDEN_XML_DECL_RE.test(xmlText)) {
     throw new Error(`Refusing unsafe XML in ${label}: <!DOCTYPE / <!ENTITY (XXE/DTD) declarations are strictly prohibited`);
   }
@@ -277,29 +298,166 @@ function decodeXmlEntities(text) {
     .replace(/&amp;/g, '&');
 }
 
-function extractXmlBlocks(xml, tagName) {
-  const re = new RegExp(`<${tagName}\\b([^>]*?)(?:\\/>|>([\\s\\S]*?)<\\/${tagName}>)`, 'gi');
-  const blocks = [];
-  let m;
-  while ((m = re.exec(xml)) !== null) {
-    if (blocks.length >= MAX_FINDINGS) break;
-    blocks.push({ attrs: parseXmlAttrs(m[1]), inner: m[2] || '' });
+function stripXmlComments(text) {
+  return String(text || '').replace(/<!--[\s\S]*?-->/g, '');
+}
+
+function decodeXmlText(rawInner) {
+  const val = String(rawInner || '').trim();
+  if (!val) return '';
+  if (!val.includes('<![CDATA[')) return decodeXmlEntities(stripXmlComments(val));
+  const parts = [];
+  let lastIdx = 0;
+  const cdataRe = /<!\[CDATA\[([\s\S]*?)\]\]>/g;
+  let cm;
+  while ((cm = cdataRe.exec(val)) !== null) {
+    if (cm.index > lastIdx) {
+      parts.push(decodeXmlEntities(stripXmlComments(val.slice(lastIdx, cm.index))));
+    }
+    parts.push(cm[1]);
+    lastIdx = cm.index + cm[0].length;
   }
+  if (lastIdx < val.length) {
+    parts.push(decodeXmlEntities(stripXmlComments(val.slice(lastIdx))));
+  }
+  return parts.join('');
+}
+
+function isXmlTagBoundary(ch) {
+  return !ch || ch === '>' || ch === '/' || ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n';
+}
+
+// Linear O(N) tag-header terminator: per XML 1.0 §2.3, raw '<' is illegal anywhere inside a tag header
+// (even inside quoted attribute values), so bailing on '<' guarantees scanXmlBlocks never re-scans bytes.
+function findXmlTagClose(xml, startIdx) {
+  let quote = '';
+  for (let i = startIdx; i < xml.length; i += 1) {
+    const ch = xml[i];
+    if (ch === '<') return { gt: -1, nextPos: i };
+    if (quote) {
+      if (ch === quote) quote = '';
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '>') {
+      return { gt: i, nextPos: i + 1 };
+    }
+  }
+  return { gt: -1, nextPos: xml.length };
+}
+
+// Linear O(N) single-pass XML block scanner: skips comments, CDATA, PIs, handles quoted '>' in attributes,
+// and tracks same-name nesting depth without quadratic backtracking (RT-11).
+function scanXmlBlocks(xml, tagName, { maxBlocks = MAX_FINDINGS, skipSelfClosing = false } = {}) {
+  const src = String(xml || '');
+  const target = String(tagName || '').toLowerCase();
+  const tLen = target.length;
+  if (!src || !tLen) return [];
+
+  const blocks = [];
+  const stack = [];
+  let pos = 0;
+  const len = src.length;
+
+  while (pos < len && blocks.length < maxBlocks) {
+    const lt = src.indexOf('<', pos);
+    if (lt === -1) break;
+
+    if (src.startsWith('<!--', lt)) {
+      const end = src.indexOf('-->', lt + 4);
+      if (end === -1) break;
+      pos = end + 3;
+      continue;
+    }
+    if (src.startsWith('<![CDATA[', lt)) {
+      const end = src.indexOf(']]>', lt + 9);
+      if (end === -1) break;
+      pos = end + 3;
+      continue;
+    }
+    if (src.startsWith('<?', lt)) {
+      const end = src.indexOf('?>', lt + 2);
+      if (end === -1) break;
+      pos = end + 2;
+      continue;
+    }
+
+    // Closing tag </tagName>
+    if (src[lt + 1] === '/') {
+      const nameStart = lt + 2;
+      if (
+        src.slice(nameStart, nameStart + tLen).toLowerCase() === target &&
+        isXmlTagBoundary(src[nameStart + tLen])
+      ) {
+        const gt = src.indexOf('>', nameStart + tLen);
+        if (gt === -1) break;
+        const trailing = src.slice(nameStart + tLen, gt).trim();
+        if (trailing === '' && stack.length > 0) {
+          const frame = stack.pop();
+          if (stack.length === 0) {
+            blocks.push({
+              attrs: parseXmlAttrs(frame.attrStr),
+              inner: src.slice(frame.innerStart, lt),
+            });
+          }
+        }
+        pos = gt + 1;
+        continue;
+      }
+      pos = lt + 2;
+      continue;
+    }
+
+    // Opening tag <tagName ...> or <tagName .../>
+    const nameStart = lt + 1;
+    if (
+      src.slice(nameStart, nameStart + tLen).toLowerCase() === target &&
+      isXmlTagBoundary(src[nameStart + tLen])
+    ) {
+      const { gt, nextPos } = findXmlTagClose(src, nameStart + tLen);
+      if (gt === -1) {
+        pos = nextPos;
+        continue;
+      }
+
+      let k = gt - 1;
+      while (k >= nameStart + tLen && (src[k] === ' ' || src[k] === '\t' || src[k] === '\r' || src[k] === '\n')) {
+        k -= 1;
+      }
+      const isSelfClosing = src[k] === '/';
+      const attrEnd = isSelfClosing ? k : gt;
+      const attrStr = src.slice(nameStart + tLen, attrEnd);
+
+      if (isSelfClosing) {
+        if (stack.length === 0 && !skipSelfClosing) {
+          blocks.push({ attrs: parseXmlAttrs(attrStr), inner: '' });
+        }
+      } else {
+        stack.push({ attrStr, innerStart: gt + 1 });
+      }
+      pos = nextPos;
+      continue;
+    }
+
+    // Skip over unrelated tags safely (respecting quoted '>' inside attributes without rescanning)
+    const { nextPos } = findXmlTagClose(src, lt + 1);
+    pos = nextPos;
+  }
+
   return blocks;
 }
 
+function extractXmlBlocks(xml, tagName) {
+  return scanXmlBlocks(xml, tagName, { maxBlocks: MAX_FINDINGS, skipSelfClosing: false });
+}
+
 function extractXmlTagText(xml, tagName) {
-  const re = new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)<\\/${tagName}>`, 'i');
-  const m = xml.match(re);
-  if (!m) return '';
-  let val = m[1].trim();
-  const cdata = val.match(/^<!\[CDATA\[([\s\S]*?)\]\]>$/);
-  if (cdata) return cdata[1];
-  return decodeXmlEntities(val);
+  const blocks = scanXmlBlocks(xml, tagName, { maxBlocks: 1, skipSelfClosing: true });
+  if (blocks.length === 0) return '';
+  return decodeXmlText(blocks[0].inner);
 }
 
 function parseXmlAttrs(attrStr) {
-  const attrs = {};
+  const attrs = Object.create(null);
   const re = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
   let m;
   while ((m = re.exec(String(attrStr || ''))) !== null) {
@@ -313,7 +471,10 @@ function readBoundedIngestText(filePath, label = 'scanner report', stopDir = nul
 }
 
 function parseBoundedJson(rawText, label = 'JSON scanner output') {
-  if (Buffer.byteLength(String(rawText || ''), 'utf8') > MAX_INGEST_BYTES) {
+  if (typeof rawText !== 'string') {
+    throw new Error(`Invalid JSON in ${label}: expected UTF-8 string`);
+  }
+  if (Buffer.byteLength(rawText, 'utf8') > MAX_INGEST_BYTES) {
     throw new Error(`${label} exceeds maximum size (${MAX_INGEST_BYTES} bytes)`);
   }
   let parsed;
@@ -341,8 +502,10 @@ module.exports = {
   normalizeRoutePath,
   computeFindingFingerprint,
   buildCanonicalFinding,
+  assertBoundedText,
   assertSafeXml,
   decodeXmlEntities,
+  decodeXmlText,
   extractXmlBlocks,
   extractXmlTagText,
   parseXmlAttrs,

@@ -8,10 +8,10 @@ const { summarizeCounts } = require('../correlate');
 
 const SEAL_SVG_PATH = path.resolve(__dirname, '..', '..', 'assets', 'seal.svg');
 
-function loadSealSvgSafe() {
+function loadSealSvgSafe(svgPath = SEAL_SVG_PATH) {
   try {
-    const svg = readRegularFileBounded(SEAL_SVG_PATH, 64 * 1024, 'seal.svg');
-    if (/<script\b/i.test(svg)) return '';
+    const svg = readRegularFileBounded(svgPath, 64 * 1024, 'seal.svg');
+    if (/<script\b|<foreignObject\b|\bon[a-z]+\s*=|javascript:/i.test(svg)) return '';
     return svg.trim();
   } catch {
     return '';
@@ -43,18 +43,24 @@ function emitSecurityReportHtml({
 
   const rowsHtml = findings.map((f) => {
     const loc = f.location || {};
-    const where = loc.file
+    const sev = String(f.severity || 'info').toLowerCase();
+    const whereRaw = loc.file
       ? `${loc.file}${loc.line ? `:${loc.line}` : ''}`
       : (loc.route ? `${loc.method || 'HTTP'} ${loc.route}` : '—');
-    const summary = redactEvidence((f.evidence && f.evidence.summary) || f.title).text;
+    const where = redactEvidence(whereRaw).text;
+    const titleClean = redactEvidence(f.title || 'Security finding').text;
+    const summary = redactEvidence((f.evidence && f.evidence.summary) || titleClean).text;
+    const snippetRaw = f.evidence && f.evidence.snippet ? redactEvidence(f.evidence.snippet).text : '';
+    const snippetHtml = snippetRaw ? `<pre class="snippet"><code>${escapeHtml(sanitizeText(snippetRaw, 240))}</code></pre>` : '';
+    const ruleTag = f.ruleId ? `<div class="sub">Rule: <code>${escapeHtml(sanitizeText(f.ruleId, 120))}</code></div>` : '';
     return [
       '<tr>',
-      `<td><code>${escapeHtml(f.id)}</code></td>`,
-      `<td><span class="badge" style="border-color:${severityColor(f.severity)};color:${severityColor(f.severity)}">${escapeHtml(f.severity.toUpperCase())}</span></td>`,
+      `<td><code>${escapeHtml(f.id || '—')}</code></td>`,
+      `<td><span class="badge" style="border-color:${severityColor(sev)};color:${severityColor(sev)}">${escapeHtml(sev.toUpperCase())}</span></td>`,
       `<td><code>${escapeHtml(String((f.cvss && f.cvss.score) ?? 0))}</code></td>`,
-      `<td><code>${escapeHtml(f.verification)}</code></td>`,
-      `<td><code>${escapeHtml(f.status)}</code></td>`,
-      `<td><strong>${escapeHtml(f.title)}</strong><div class="sub">${escapeHtml(sanitizeText(summary, 220))}</div></td>`,
+      `<td><code>${escapeHtml(f.verification || 'static-only')}</code></td>`,
+      `<td><code>${escapeHtml(f.status || 'open')}</code></td>`,
+      `<td><strong>${escapeHtml(titleClean)}</strong><div class="sub">${escapeHtml(sanitizeText(summary, 220))}</div>${ruleTag}${snippetHtml}</td>`,
       `<td><code>${escapeHtml(where)}</code>${loc.isBridge ? ' <span class="bridge">BRIDGE</span>' : ''}</td>`,
       `<td><code>${escapeHtml((f.cwe || []).join(', ') || '—')}</code></td>`,
       `<td><code>${escapeHtml((f.tools || []).join(', '))}</code></td>`,
@@ -102,6 +108,7 @@ function emitSecurityReportHtml({
   .badge { display:inline-block; padding:2px 7px; border-radius:4px; border:1px solid; font-size:0.74rem; font-weight:700; }
   .bridge { display:inline-block; padding:1px 5px; border-radius:3px; background:rgba(239,68,68,0.18); color:#ef4444; font-size:0.7rem; font-weight:700; }
   .sub { color:var(--muted); font-size:0.82rem; margin-top:4px; }
+  .snippet { margin:6px 0 0 0; padding:6px 8px; background:#090d0b; border:1px solid var(--border); border-radius:4px; overflow-x:auto; font-size:0.78rem; }
 </style>
 </head>
 <body>
@@ -119,6 +126,7 @@ function emitSecurityReportHtml({
   <div class="kpi"><div class="label">Medium</div><div class="val" style="color:var(--amber)">${counts.medium}</div></div>
   <div class="kpi"><div class="label">Low</div><div class="val" style="color:var(--cyan)">${counts.low}</div></div>
   <div class="kpi"><div class="label">DAST Confirmed</div><div class="val" style="color:var(--green)">${counts.dastVerified}</div></div>
+  <div class="kpi"><div class="label">Static-Only</div><div class="val" style="color:var(--muted)">${counts.staticOnly}</div></div>
   <div class="kpi"><div class="label">Verified Fixed</div><div class="val" style="color:var(--green)">${counts.verifiedFixed}</div></div>
 </section>
 
@@ -169,25 +177,32 @@ function emitSecurityReportPdfBuffer({
     `Auditor: ${personaLabel} | Posture: ${posture.toUpperCase()}`,
     `Audit Commit: ${gitStamp.gitCommit || '0'.repeat(40)} | Dirty: ${gitStamp.gitDirty ? 'yes' : 'no'}`,
     `Audit Tree:   ${gitStamp.gitTree || '0'.repeat(40)}`,
-    `Summary: Critical=${counts.critical} High=${counts.high} Medium=${counts.medium} Low=${counts.low} DAST-Confirmed=${counts.dastVerified} Fixed=${counts.verifiedFixed}`,
+    `Summary: Critical=${counts.critical} High=${counts.high} Medium=${counts.medium} Low=${counts.low} DAST-Confirmed=${counts.dastVerified} Static-Only=${counts.staticOnly} Fixed=${counts.verifiedFixed}`,
     `Scanners Run: ${scannersRun.join(', ') || 'none'}`,
-    `DAST Attestation: ${dastAttestation ? `${dastAttestation.ticketRef} (${dastAttestation.mode}, sha256:${dastAttestation.attestationSha256.slice(0, 16)}...)` : 'Loopback-only / none'}`,
+    `DAST Attestation: ${dastAttestation ? `${dastAttestation.ticketRef || 'n/a'} (${dastAttestation.mode || 'unknown'}, sha256:${String(dastAttestation.attestationSha256 || '').slice(0, 16)}...)` : 'Loopback-only / none'}`,
     '----------------------------------------------------------------------------------------------------',
   ];
 
   if (findings.length === 0) {
     textLines.push('No findings recorded.');
   } else {
-    for (const f of findings.slice(0, 42)) {
+    const MAX_PDF_FINDINGS = 42;
+    for (const f of findings.slice(0, MAX_PDF_FINDINGS)) {
       const loc = f.location || {};
-      const where = loc.file ? `${loc.file}:${loc.line || 0}` : (loc.route || 'n/a');
+      const sev = String(f.severity || 'info').toUpperCase();
+      const where = redactEvidence(loc.file ? `${loc.file}:${loc.line || 0}` : (loc.route || 'n/a')).text;
+      const titleClean = redactEvidence(f.title || 'Security finding').text;
       textLines.push(
-        `${f.id} [${f.severity.toUpperCase()} ${(f.cvss && f.cvss.score) ?? 0}] [${f.verification}] [${f.status}] ${f.title} (${where})`
+        `${f.id || 'TF-000'} [${sev} ${(f.cvss && f.cvss.score) ?? 0}] [${f.verification || 'static-only'}] [${f.status || 'open'}] ${titleClean} (${where})`
       );
+    }
+    if (findings.length > MAX_PDF_FINDINGS) {
+      textLines.push(`... plus ${findings.length - MAX_PDF_FINDINGS} additional finding(s); see findings.json / findings.sarif`);
     }
   }
   textLines.push('----------------------------------------------------------------------------------------------------');
   textLines.push(`Not Checked: ${notChecked.join('; ') || 'None'}`);
+  textLines.push('Renderer: Built-in deterministic PDF 1.4 writer (no external headless browser required)');
 
   const streamOps = ['BT', '/F1 9 Tf', '40 752 Td', '13 TL'];
   textLines.forEach((line, idx) => {
@@ -223,6 +238,8 @@ function emitSecurityReportPdfBuffer({
 }
 
 module.exports = {
+  loadSealSvgSafe,
+  severityColor,
   emitSecurityReportHtml,
   emitSecurityReportPdfBuffer,
 };

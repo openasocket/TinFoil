@@ -3,6 +3,7 @@
 // Seeds from .neckbeard.json architecture.modules & flows when present, else falls back cleanly.
 
 const { sanitizeText } = require('../../lib/censor');
+const { VERIFICATION_ORDER } = require('../ingest/common');
 const { renderAttackGraphMermaid } = require('../attack-graph');
 
 const STRIDE_MAP = Object.freeze([
@@ -19,6 +20,25 @@ function mermaidSafeId(str, idx) {
   return clean ? `N_${clean}_${idx}` : `N_${idx}`;
 }
 
+function mermaidSafeLabel(label, maxLen = 48) {
+  return sanitizeText(label, maxLen)
+    .replace(/%%/g, '')
+    .replace(/[`"<>|[\]{};]/g, (ch) => {
+      if (ch === '<') return '&lt;';
+      if (ch === '>') return '&gt;';
+      if (ch === '"' || ch === '`') return "'";
+      return ' ';
+    })
+    .replace(/\s{2,}/g, ' ')
+    .trim() || 'node';
+}
+
+function mdTableCell(text, maxLen = 120) {
+  return sanitizeText(text, maxLen)
+    .replace(/\|/g, '\\|')
+    .replace(/`/g, "'");
+}
+
 function buildMermaidDfd(neckbeard, findings) {
   const lines = ['```mermaid', 'flowchart LR', '  EXT["External Untrusted Actor"]'];
   const flows = neckbeard && neckbeard.architecture && Array.isArray(neckbeard.architecture.flows)
@@ -28,11 +48,12 @@ function buildMermaidDfd(neckbeard, findings) {
     ? neckbeard.architecture.modules.slice(0, 12)
     : [];
 
+  let emittedGraph = false;
   if (flows.length > 0) {
     const nodeIds = new Map();
     let idx = 1;
     const ensureNode = (label) => {
-      const clean = sanitizeText(label, 48).replace(/"/g, "'");
+      const clean = mermaidSafeLabel(label, 48);
       if (!nodeIds.has(clean)) {
         const id = mermaidSafeId(clean, idx++);
         nodeIds.set(clean, id);
@@ -47,24 +68,29 @@ function buildMermaidDfd(neckbeard, findings) {
           const a = ensureNode(parts[i]);
           const b = ensureNode(parts[i + 1]);
           lines.push(`  ${a} --> ${b}`);
+          emittedGraph = true;
         }
       } else if (fl && typeof fl === 'object' && fl.from && fl.to) {
         const a = ensureNode(fl.from);
         const b = ensureNode(fl.to);
         lines.push(`  ${a} --> ${b}`);
+        emittedGraph = true;
       }
     }
-  } else if (modules.length > 0) {
+  }
+  if (!emittedGraph && modules.length > 0) {
     let idx = 1;
     for (const mod of modules) {
       const name = typeof mod === 'string' ? mod : (mod && (mod.name || mod.dir || mod.path));
       if (!name) continue;
       const id = mermaidSafeId(name, idx++);
-      const clean = sanitizeText(name, 48).replace(/"/g, "'");
+      const clean = mermaidSafeLabel(name, 48);
       lines.push(`  ${id}["${clean}"]`);
       lines.push(`  EXT --> ${id}`);
+      emittedGraph = true;
     }
-  } else {
+  }
+  if (!emittedGraph) {
     lines.push('  ING["HTTP / CLI Ingress"]');
     lines.push('  APP["Application Logic & AuthZ"]');
     lines.push('  SINK["Privileged Sinks (SQL / FS / Proc / Egress)"]');
@@ -78,7 +104,7 @@ function buildMermaidDfd(neckbeard, findings) {
     lines.push('  subgraph BRIDGES["High-Risk Trust Bridges"]');
     bridgeFiles.forEach((bf, i) => {
       const id = `BR_${i + 1}`;
-      lines.push(`    ${id}["${sanitizeText(bf, 48).replace(/"/g, "'")}"]`);
+      lines.push(`    ${id}["${mermaidSafeLabel(bf, 48)}"]`);
     });
     lines.push('  end');
   }
@@ -119,8 +145,10 @@ function emitThreatModelMarkdown({
     lines.push('| Path | Entry | Sink & CWE | Hops | Guards on Path | Risk |');
     lines.push('|---|---|---|---|---|---|');
     for (const p of attackSurface.attackPaths.slice(0, 15)) {
-      const guardLabel = p.unguarded ? '**NONE (unguarded)**' : p.guardsOnPath.join(', ');
-      lines.push(`| \`${p.id}\` | \`${p.entryMethod} ${p.entryRoute}\` (\`${p.entryFile}\`) | \`${p.sink}\` (\`${p.cwe}\` · \`${p.sinkFile}:${p.sinkLine}\`) | ${p.hops} | ${guardLabel} | ${p.riskScore}/100 |`);
+      const guardLabel = p.unguarded
+        ? '**NONE (unguarded)**'
+        : mdTableCell(Array.isArray(p.guardsOnPath) && p.guardsOnPath.length ? p.guardsOnPath.join(', ') : 'guarded', 100);
+      lines.push(`| \`${mdTableCell(p.id, 40)}\` | \`${mdTableCell(`${p.entryMethod || 'HTTP'} ${p.entryRoute || '/'}`, 80)}\` (\`${mdTableCell(p.entryFile || '', 80)}\`) | \`${mdTableCell(p.sink || 'app', 40)}\` (\`${mdTableCell(p.cwe || '', 20)}\` · \`${mdTableCell(p.sinkFile || '', 80)}:${Number(p.sinkLine) || 0}\`) | ${Number(p.hops) || 0} | ${guardLabel} | ${Number(p.riskScore) || 0}/100 |`);
     }
     lines.push('');
   }
@@ -136,10 +164,18 @@ function emitThreatModelMarkdown({
     const matched = openFindings.filter((f) =>
       (f.cwe || []).some((c) => cat.cwes.includes(c))
     );
-    const ids = matched.length ? matched.slice(0, 5).map((f) => `\`${f.id}\``).join(', ') : '_None detected_';
-    const topVer = matched.length ? matched[0].verification : 'n/a';
+    const ids = matched.length ? matched.slice(0, 5).map((f) => `\`${mdTableCell(f.id, 40)}\``).join(', ') : '_None detected_';
+    let topVer = 'n/a';
+    let topRank = -1;
+    for (const m of matched) {
+      const r = VERIFICATION_ORDER[m.verification] || 0;
+      if (r > topRank) {
+        topRank = r;
+        topVer = m.verification || 'static-only';
+      }
+    }
     const control = matched.length && matched[0].remediation && matched[0].remediation.rootFix
-      ? sanitizeText(matched[0].remediation.rootFix, 100)
+      ? mdTableCell(matched[0].remediation.rootFix, 100)
       : 'Enforce boundary validation, least privilege, and deterministic verification.';
     lines.push(`| **${cat.letter} — ${cat.name}** | ${ids} | \`${topVer}\` | ${control} |`);
   }

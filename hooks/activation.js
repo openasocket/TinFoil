@@ -32,6 +32,11 @@ function normalizeLevelValue(value) {
   return null;
 }
 
+function validActiveLevel(value, fallback = 'full') {
+  const v = normalizeLevelValue(value);
+  return v && VALID_LEVELS.has(v) ? v : fallback;
+}
+
 function isTruthyEnv(value) {
   const v = String(value || '').trim().toLowerCase();
   return v === '1' || v === 'true' || v === 'yes' || v === 'on';
@@ -140,7 +145,7 @@ function writePersonaSessionState(personaId, sessionId, patch, env = process.env
     st.personas[id] = nextEntry;
 
     if (patch && patch.oneShot === true) {
-      st.oneshot = { persona: id, level: normalizeLevelValue(patch.oneShotLevel) || 'full' };
+      st.oneshot = { persona: id, level: validActiveLevel(patch.oneShotLevel, 'full') };
     } else if (patch && patch.oneShot === false && st.oneshot && st.oneshot.persona === id) {
       st.oneshot = null;
     }
@@ -175,6 +180,7 @@ function resolveActivation(personaId, sessionId, env = process.env, opts = {}) {
   const id = String(personaId || 'tinfoil').trim().toLowerCase();
   const envPrefix = id.toUpperCase();
   const explicitEnvLevel = normalizeLevelValue(safe[`${envPrefix}_LEVEL`]);
+  const activeEnvLevel = explicitEnvLevel && VALID_LEVELS.has(explicitEnvLevel) ? explicitEnvLevel : null;
   let fallbackLevel = 'full';
   if (typeof opts.defaultLevelFn === 'function') {
     const dl = normalizeLevelValue(opts.defaultLevelFn(safe));
@@ -190,7 +196,7 @@ function resolveActivation(personaId, sessionId, env = process.env, opts = {}) {
     return {
       active: true,
       mode: 'one-shot',
-      level: normalizeLevelValue(personaState.oneShotLevel) || fallbackLevel,
+      level: validActiveLevel(personaState.oneShotLevel, fallbackLevel),
       hydrated: Boolean(personaState.hydrated),
       persona: personaState.persona || null,
     };
@@ -204,7 +210,7 @@ function resolveActivation(personaId, sessionId, env = process.env, opts = {}) {
     return {
       active: true,
       mode: 'persona',
-      level: normalizeLevelValue(personaState.level) || fallbackLevel,
+      level: validActiveLevel(personaState.level, fallbackLevel),
       hydrated: Boolean(personaState.hydrated),
       persona: personaState.persona || null,
     };
@@ -215,7 +221,7 @@ function resolveActivation(personaId, sessionId, env = process.env, opts = {}) {
     return {
       active: true,
       mode: 'crew',
-      level: normalizeLevelValue(crewState.level) || fallbackLevel,
+      level: validActiveLevel(crewState.level, fallbackLevel),
       hydrated: Boolean(personaState && personaState.hydrated),
       persona: personaState.persona || null,
     };
@@ -225,18 +231,18 @@ function resolveActivation(personaId, sessionId, env = process.env, opts = {}) {
   const activeTarget = String(safe.CREW_ACTIVE_PERSONA || safe.CREW_SOLO_PERSONA || '').trim().toLowerCase();
   if (activeTarget) {
     if (activeTarget === id) {
-      return { active: true, mode: 'orchestrated', level: explicitEnvLevel || fallbackLevel, hydrated: false, persona: personaState.persona || null };
+      return { active: true, mode: 'orchestrated', level: activeEnvLevel || fallbackLevel, hydrated: false, persona: personaState.persona || null };
     }
     return { active: false, mode: 'standby', level: 'off', hydrated: false, persona: personaState.persona || null };
   }
   if (isTruthyEnv(safe.CREW_EAGER_LOAD)) {
-    return { active: true, mode: 'env', level: explicitEnvLevel || fallbackLevel, hydrated: false, persona: personaState.persona || null };
+    return { active: true, mode: 'env', level: activeEnvLevel || fallbackLevel, hydrated: false, persona: personaState.persona || null };
   }
   if (isTruthyEnv(safe.CREW_ENABLED)) {
-    return { active: true, mode: 'crew', level: explicitEnvLevel || fallbackLevel, hydrated: false, persona: personaState.persona || null };
+    return { active: true, mode: 'crew', level: activeEnvLevel || fallbackLevel, hydrated: false, persona: personaState.persona || null };
   }
-  if (explicitEnvLevel && explicitEnvLevel !== 'off') {
-    return { active: true, mode: 'env', level: explicitEnvLevel, hydrated: false, persona: personaState.persona || null };
+  if (activeEnvLevel) {
+    return { active: true, mode: 'env', level: activeEnvLevel, hydrated: false, persona: personaState.persona || null };
   }
   if (isTruthyEnv(safe[`${envPrefix}_AUTO_ACTIVATE`])) {
     return { active: true, mode: 'env', level: fallbackLevel, hydrated: false, persona: personaState.persona || null };

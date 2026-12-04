@@ -25,8 +25,16 @@ function buildFullTinfoilContext(input = {}, env = process.env, ensembleInfoOver
   const safeInput = input || {};
   const safeEnv = env || process.env;
   const sessionId = safeInput.session_id || safeInput.sessionId || '';
-  const level = levelOverride || readLevel(sessionId, safeEnv);
-  if (level === 'off') return '';
+  let level = levelOverride;
+  if (!level) {
+    const act = _act.resolveActivation('tinfoil', sessionId, safeEnv, {
+      personaStateDir: stateDir(safeEnv),
+      defaultLevelFn: defaultLevel,
+    });
+    if (act.mode === 'off') return '';
+    level = act.active ? act.level : readLevel(sessionId, safeEnv);
+  }
+  if (!level || level === 'off') return '';
 
   const cwd = safeInput.cwd || process.cwd();
   const persona = _act.resolveSessionPersona('tinfoil', sessionId, safeEnv, defaultAlterEgo);
@@ -41,45 +49,51 @@ function buildFullTinfoilContext(input = {}, env = process.env, ensembleInfoOver
   return text;
 }
 
+function handleSessionStart(input = {}, env = process.env) {
+  const safeInput = input || {};
+  const safeEnv = env || process.env;
+  const sessionId = safeInput.session_id || safeInput.sessionId || '';
+  const cwd = safeInput.cwd || process.cwd();
+  const act = _act.resolveActivation('tinfoil', sessionId, safeEnv, {
+    personaStateDir: stateDir(safeEnv),
+    defaultLevelFn: defaultLevel,
+  });
+  if (!act.active) return '';
+
+  const level = act.level;
+  try { writeLevel(sessionId, level, safeEnv); } catch { /* best-effort */ }
+  const ensembleInfo = detectCrewEnsemble('tinfoil', cwd, safeEnv);
+
+  if (act.mode === 'crew') {
+    if (ensembleInfo.isEnsembleLeader || (ensembleInfo.installedPeers && ensembleInfo.installedPeers.length <= 1)) {
+      return _act.formatCrewRosterBanner(ensembleInfo, level) || '';
+    }
+    return '';
+  }
+
+  if (shouldDeferSessionStart(ensembleInfo, safeEnv) && act.mode !== 'orchestrated' && act.mode !== 'persona' && act.mode !== 'env' && act.mode !== 'one-shot') {
+    if (ensembleInfo.isEnsembleLeader) {
+      return formatEnsembleRosterIndex(ensembleInfo) || '';
+    }
+    return '';
+  }
+
+  const text = buildFullTinfoilContext(safeInput, safeEnv, ensembleInfo, level);
+  _act.markHydrated('tinfoil', sessionId, stateDir(safeEnv), safeEnv);
+  markPersonaHydrated('tinfoil', sessionId, stateDir(safeEnv));
+  return text || '';
+}
+
 module.exports = {
   buildFullTinfoilContext,
   buildFullContext: buildFullTinfoilContext,
+  handleSessionStart,
 };
 
 if (require.main === module) {
   (async () => {
     const input = await readInput();
-    const sessionId = input.session_id || input.sessionId || '';
-    const cwd = input.cwd || process.cwd();
-    const act = _act.resolveActivation('tinfoil', sessionId, process.env, {
-      personaStateDir: stateDir(process.env),
-      defaultLevelFn: defaultLevel,
-    });
-    if (!act.active) return;
-
-    const level = act.level;
-    try { writeLevel(sessionId, level, process.env); } catch { /* best-effort */ }
-    const ensembleInfo = detectCrewEnsemble('tinfoil', cwd, process.env);
-
-    if (act.mode === 'crew') {
-      if (ensembleInfo.isEnsembleLeader || (ensembleInfo.installedPeers && ensembleInfo.installedPeers.length <= 1)) {
-        const roster = _act.formatCrewRosterBanner(ensembleInfo, level);
-        if (roster) emitContext('SessionStart', roster);
-      }
-      return;
-    }
-
-    if (shouldDeferSessionStart(ensembleInfo, process.env) && act.mode !== 'orchestrated' && act.mode !== 'persona' && act.mode !== 'env') {
-      if (ensembleInfo.isEnsembleLeader) {
-        const roster = formatEnsembleRosterIndex(ensembleInfo);
-        if (roster) emitContext('SessionStart', roster);
-      }
-      return;
-    }
-
-    const text = buildFullTinfoilContext(input, process.env, ensembleInfo, level);
-    _act.markHydrated('tinfoil', sessionId, stateDir(process.env), process.env);
-    markPersonaHydrated('tinfoil', sessionId, stateDir(process.env));
+    const text = handleSessionStart(input, process.env);
     if (text) emitContext('SessionStart', text);
   })().finally(() => setTimeout(() => process.exit(0), 0));
 }

@@ -31,6 +31,7 @@ function extractCvssScore(bag) {
   if (!bag || typeof bag !== 'object') return null;
   const candidates = [bag['security-severity'], bag.cvssScore, bag.cvss, bag.score];
   for (const c of candidates) {
+    if (c === undefined || c === null || String(c).trim() === '') continue;
     const n = Number(c);
     if (Number.isFinite(n) && n >= 0 && n <= 10) return n;
   }
@@ -76,7 +77,9 @@ function ingestSarifText(rawText, options = {}) {
       if (!res || typeof res !== 'object') continue;
 
       const ruleId = String(res.ruleId || '');
-      const rule = rulesById.get(ruleId) || {};
+      const rule = rulesById.get(ruleId) ||
+        (Number.isInteger(res.ruleIndex) && Array.isArray(driver.rules) ? driver.rules[res.ruleIndex] : null) ||
+        {};
       const ruleProps = (rule.properties && typeof rule.properties === 'object') ? rule.properties : {};
       const resProps = (res.properties && typeof res.properties === 'object') ? res.properties : {};
 
@@ -87,7 +90,8 @@ function ingestSarifText(rawText, options = {}) {
       ]);
 
       const cvssScore = extractCvssScore(resProps) ?? extractCvssScore(ruleProps);
-      const rawLevel = resProps.severity || ruleProps.severity || res.level || (rule.defaultConfiguration && rule.defaultConfiguration.level) || 'warning';
+      const explicitLevel = resProps.severity || ruleProps.severity || res.level || (rule.defaultConfiguration && rule.defaultConfiguration.level) || '';
+      const rawLevel = explicitLevel || (cvssScore !== null ? '' : 'warning');
 
       const loc0 = Array.isArray(res.locations) && res.locations[0] ? res.locations[0] : {};
       const phys = loc0.physicalLocation || {};

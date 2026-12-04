@@ -50,10 +50,18 @@ function collectBoundarySets(neckbeardStore) {
     }
     const internal = b.internal;
     if (internal && typeof internal === 'object') {
-      for (const [group, arr] of Object.entries(internal)) {
-        if (Array.isArray(arr)) {
-          for (const item of arr) {
+      for (const [group, val] of Object.entries(internal)) {
+        if (Array.isArray(val)) {
+          for (const item of val) {
             addEntry(intFiles, typeof item === 'string' ? item : (item && (item.file || item.path)), `int:${group}`);
+          }
+        } else if (val && typeof val === 'object') {
+          for (const [sub, arr] of Object.entries(val)) {
+            if (Array.isArray(arr)) {
+              for (const item of arr) {
+                addEntry(intFiles, typeof item === 'string' ? item : (item && (item.file || item.path)), `int:${sub}`);
+              }
+            }
           }
         }
       }
@@ -121,6 +129,13 @@ function importEdgelordBreaches(edgelordStore) {
   return findings;
 }
 
+function pickBetterReachability(ra, rb) {
+  if (!ra) return rb || undefined;
+  if (!rb) return ra;
+  const score = (r) => (r.reachableFromEntry ? 2 : 0) + (r.unguardedPath ? 1 : 0);
+  return score(rb) > score(ra) ? rb : ra;
+}
+
 function mergeTwoFindings(a, b) {
   const sev = SEVERITY_ORDER[b.severity] > SEVERITY_ORDER[a.severity] ? b.severity : a.severity;
   const ver = VERIFICATION_ORDER[b.verification] > VERIFICATION_ORDER[a.verification] ? b.verification : a.verification;
@@ -128,6 +143,8 @@ function mergeTwoFindings(a, b) {
   const cwe = [...new Set([...(a.cwe || []), ...(b.cwe || [])])];
   const owasp = [...new Set([...(a.owasp || []), ...(b.owasp || [])])];
   const tools = [...new Set([...(a.tools || []), ...(b.tools || [])])].sort();
+  const prismMax = Math.max(Number(a.prismRiskScore) || 0, Number(b.prismRiskScore) || 0);
+  const bestReach = pickBetterReachability(a.reachability, b.reachability);
 
   const merged = {
     ...a,
@@ -163,11 +180,30 @@ function mergeTwoFindings(a, b) {
     },
   };
 
+  if (prismMax >= 0.6) {
+    merged.prismRiskScore = Math.round(prismMax * 100) / 100;
+  }
+  if (bestReach) {
+    merged.reachability = bestReach;
+  }
+  if (a.waiverExpired || b.waiverExpired) {
+    merged.waiverExpired = true;
+    merged.status = 'open';
+  }
+
   // Corroboration upgrade: 2+ distinct static tools agreeing on the same fingerprint upgrades static-only -> sast-confirmed
   if (merged.verification === 'static-only' && merged.tools.length >= 2) {
     merged.verification = 'sast-confirmed';
   }
   return merged;
+}
+
+function isWaiverValid(waiver, nowMs) {
+  if (!waiver || typeof waiver !== 'object' || typeof waiver.expiresAtUtc !== 'string' || !waiver.expiresAtUtc.trim()) {
+    return false;
+  }
+  const expMs = Date.parse(waiver.expiresAtUtc);
+  return Number.isFinite(expMs) && nowMs < expMs;
 }
 
 function correlateFindings(rawFindings = [], context = {}) {
@@ -220,7 +256,9 @@ function correlateFindings(rawFindings = [], context = {}) {
 
     // Enrich with code-flow / attack-surface reachability (entry -> call chain -> sink)
     if (reachableByFile && f.location.file) {
-      const reach = reachableByFile[f.location.file];
+      const reach = Object.prototype.hasOwnProperty.call(reachableByFile, f.location.file)
+        ? reachableByFile[f.location.file]
+        : null;
       if (reach) {
         f.reachability = {
           reachableFromEntry: true,
@@ -252,14 +290,15 @@ function correlateFindings(rawFindings = [], context = {}) {
       title: f.title,
     });
 
-    // Enforce waiver expiry (expired waivers cannot suppress open findings)
-    if (f.status === 'waived' && f.waiver && f.waiver.expiresAtUtc) {
-      const expMs = Date.parse(f.waiver.expiresAtUtc);
-      if (!Number.isFinite(expMs) || nowMs >= expMs) {
-        f.status = 'open';
-        f.waiverExpired = true;
-        expiredWaivers.push({ fingerprint: f.fingerprint, title: f.title, expiredAt: f.waiver.expiresAtUtc });
-      }
+    // Enforce waiver expiry fail-closed (expired or missing-expiry waivers cannot suppress open findings)
+    if (f.status === 'waived' && !isWaiverValid(f.waiver, nowMs)) {
+      f.status = 'open';
+      f.waiverExpired = true;
+      expiredWaivers.push({
+        fingerprint: f.fingerprint,
+        title: f.title,
+        expiredAt: (f.waiver && f.waiver.expiresAtUtc) || 'missing-expiry',
+      });
     }
 
     const prev = byFingerprint.get(f.fingerprint);
@@ -285,6 +324,10 @@ function correlateFindings(rawFindings = [], context = {}) {
     if (unguardedDiff !== 0) return unguardedDiff;
     const reachDiff = (b.reachability && b.reachability.reachableFromEntry ? 1 : 0) - (a.reachability && a.reachability.reachableFromEntry ? 1 : 0);
     if (reachDiff !== 0) return reachDiff;
+    const unreachDiff = (a.reachability && a.reachability.unreachableStatic ? 1 : 0) - (b.reachability && b.reachability.unreachableStatic ? 1 : 0);
+    if (unreachDiff !== 0) return unreachDiff;
+    const prismDiff = (Number(b.prismRiskScore) || 0) - (Number(a.prismRiskScore) || 0);
+    if (prismDiff !== 0) return prismDiff;
     const fileCmp = (a.location.file || a.location.route).localeCompare(b.location.file || b.location.route);
     if (fileCmp !== 0) return fileCmp;
     return (a.location.line || 0) - (b.location.line || 0);
@@ -348,39 +391,99 @@ function summarizeCounts(findings = []) {
 }
 
 // Targeted post-fix re-verification: updates prior findings using new targeted scan/test results.
-function reverifyFindings(priorFindings = [], { freshFindings = [], verifiedFixedIds = [], touchedFiles = [] } = {}) {
-  const freshFingerprints = new Set(freshFindings.map((f) => f.fingerprint));
+function reverifyFindings(
+  priorFindings = [],
+  { freshFindings = [], verifiedFixedIds = [], touchedFiles = [], hasEvidence = undefined, nowMs = Date.now() } = {}
+) {
+  const freshByFingerprint = new Map();
+  for (const ff of freshFindings) {
+    if (ff && ff.fingerprint) freshByFingerprint.set(ff.fingerprint, ff);
+  }
   const fixedIdSet = new Set(verifiedFixedIds.map((id) => sanitizeText(id, 40)));
   const touchedSet = new Set(touchedFiles.map((f) => normalizeRepoRelPath(f)).filter(Boolean));
+  const evidenceSupplied = typeof hasEvidence === 'boolean'
+    ? hasEvidence
+    : (freshFindings.length > 0 || verifiedFixedIds.length > 0);
 
   const updated = [];
   const transitions = [];
+  let maxPriorNum = 0;
 
   for (const prior of priorFindings) {
+    const idMatch = String(prior.id || '').match(/^TF-(\d+)$/);
+    if (idMatch) maxPriorNum = Math.max(maxPriorNum, Number(idMatch[1]));
+
     const clone = { ...prior, location: { ...prior.location } };
     const isTouched = touchedSet.size === 0 || (clone.location.file && touchedSet.has(clone.location.file));
+    const freshHit = freshByFingerprint.get(clone.fingerprint);
 
     if (clone.status === 'open' || clone.status === 'in-remediation') {
-      if (fixedIdSet.has(clone.id) && !freshFingerprints.has(clone.fingerprint)) {
+      if (fixedIdSet.has(clone.id) && !freshHit) {
         clone.status = 'verified-fixed';
-        transitions.push({ id: clone.id, from: prior.status, to: 'verified-fixed', reason: 'reproducer-passed' });
-      } else if (isTouched && touchedSet.size > 0 && !freshFingerprints.has(clone.fingerprint)) {
+        delete clone.reopened;
+        transitions.push({ id: clone.id, from: prior.status, to: 'verified-fixed', transition: 'verified-fixed', reason: 'reproducer-passed' });
+      } else if (evidenceSupplied && isTouched && touchedSet.size > 0 && !freshHit) {
         clone.status = 'verified-fixed';
-        transitions.push({ id: clone.id, from: prior.status, to: 'verified-fixed', reason: 'clean-targeted-rescan' });
+        delete clone.reopened;
+        transitions.push({ id: clone.id, from: prior.status, to: 'verified-fixed', transition: 'verified-fixed', reason: 'clean-targeted-rescan' });
+      } else if (freshHit) {
+        const merged = mergeTwoFindings(clone, freshHit);
+        Object.assign(clone, merged, { id: clone.id, status: prior.status });
+        transitions.push({
+          id: clone.id,
+          from: prior.status,
+          to: clone.status,
+          transition: 'still-open',
+          reason: fixedIdSet.has(clone.id) ? 'reproducer-still-failing' : 'persisted-in-rescan',
+        });
       }
+    } else if (clone.status === 'verified-fixed') {
+      if (freshHit) {
+        const merged = mergeTwoFindings(clone, freshHit);
+        Object.assign(clone, merged, { id: clone.id, status: 'open', reopened: true });
+        transitions.push({
+          id: clone.id,
+          from: 'verified-fixed',
+          to: 'open',
+          transition: 'reopened',
+          reason: 'reintroduced-in-rescan',
+        });
+      }
+    } else if (clone.status === 'waived') {
+      if (!isWaiverValid(clone.waiver, nowMs)) {
+        if (freshHit) {
+          const merged = mergeTwoFindings(clone, freshHit);
+          Object.assign(clone, merged, { id: clone.id });
+        }
+        clone.status = 'open';
+        clone.waiverExpired = true;
+        clone.reopened = true;
+        transitions.push({
+          id: clone.id,
+          from: 'waived',
+          to: 'open',
+          transition: 'reopened',
+          reason: 'waiver-expired',
+        });
+      }
+      // Active valid waiver stays 'waived' (suppressed even if freshHit is present)
     }
+
     updated.push(clone);
   }
 
   // Append any newly introduced regressions
   const priorFps = new Set(priorFindings.map((f) => f.fingerprint));
-  let nextNum = updated.length + 1;
+  const seenFreshFps = new Set();
+  let nextNum = Math.max(updated.length, maxPriorNum) + 1;
   for (const fresh of freshFindings) {
-    if (!priorFps.has(fresh.fingerprint)) {
-      const reg = { ...fresh, id: `TF-${String(nextNum++).padStart(3, '0')}` };
-      updated.push(reg);
-      transitions.push({ id: reg.id, from: 'none', to: 'open', reason: 'regression-detected' });
+    if (!fresh || !fresh.fingerprint || priorFps.has(fresh.fingerprint) || seenFreshFps.has(fresh.fingerprint)) {
+      continue;
     }
+    seenFreshFps.add(fresh.fingerprint);
+    const reg = { ...fresh, id: `TF-${String(nextNum++).padStart(3, '0')}` };
+    updated.push(reg);
+    transitions.push({ id: reg.id, from: 'none', to: 'open', transition: 'regression', reason: 'regression-detected' });
   }
 
   return {

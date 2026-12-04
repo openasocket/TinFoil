@@ -1,12 +1,23 @@
 'use strict';
 // Deterministic SARIF 2.1.0 Emitter (engine/emit/sarif.js).
 
+const crypto = require('crypto');
 const { redactEvidence, sanitizeText } = require('../../lib/censor');
+
+const SARIF_LEVEL_RANK = Object.freeze({ error: 3, warning: 2, note: 1 });
 
 function severityToSarifLevel(sev) {
   if (sev === 'critical' || sev === 'high') return 'error';
   if (sev === 'medium') return 'warning';
   return 'note';
+}
+
+function fallbackFingerprint(ruleId, f) {
+  const loc = f.location || {};
+  return crypto
+    .createHash('sha256')
+    .update(`${ruleId}|${f.id || ''}|${loc.file || loc.route || ''}|${loc.line || 0}|${f.title || ''}`, 'utf8')
+    .digest('hex');
 }
 
 function emitSarifDocument({
@@ -21,40 +32,59 @@ function emitSarifDocument({
   const results = [];
 
   for (const f of findings) {
-    const ruleId = (f.cwe && f.cwe[0]) ? `TINFOIL-${f.cwe[0]}` : `TINFOIL-${f.id}`;
+    const ruleId = (f.cwe && f.cwe[0]) ? `TINFOIL-${f.cwe[0]}` : `TINFOIL-${f.id || 'UNKNOWN'}`;
+    const safeTitle = redactEvidence(f.title || 'Security finding').text;
+    const score = (f.cvss && Number.isFinite(Number(f.cvss.score))) ? Number(f.cvss.score) : 5.0;
+    const level = severityToSarifLevel(f.severity);
+    const ruleTags = [...new Set(['security', ...(f.cwe || []), ...(f.owasp || [])])];
+
     if (!rulesMap.has(ruleId)) {
       rulesMap.set(ruleId, {
         id: ruleId,
-        name: sanitizeText(f.title, 120),
-        shortDescription: { text: sanitizeText(f.title, 160) },
+        name: sanitizeText(safeTitle, 120),
+        shortDescription: { text: sanitizeText(safeTitle, 160) },
         help: {
           text: sanitizeText(
-            (f.remediation && f.remediation.rootFix) || 'Apply server-side validation, authorization, and parameterization.',
+            redactEvidence((f.remediation && f.remediation.rootFix) || 'Apply server-side validation, authorization, and parameterization.').text,
             400
           ),
         },
-        defaultConfiguration: { level: severityToSarifLevel(f.severity) },
+        defaultConfiguration: { level },
         properties: {
-          tags: [...new Set(['security', ...(f.cwe || []), ...(f.owasp || [])])],
-          'security-severity': String((f.cvss && f.cvss.score) ?? 5.0),
+          tags: ruleTags,
+          'security-severity': String(score),
         },
       });
+    } else {
+      const existing = rulesMap.get(ruleId);
+      existing.properties.tags = [...new Set([...existing.properties.tags, ...ruleTags])];
+      if (score > Number(existing.properties['security-severity'])) {
+        existing.properties['security-severity'] = String(score);
+      }
+      if (SARIF_LEVEL_RANK[level] > SARIF_LEVEL_RANK[existing.defaultConfiguration.level]) {
+        existing.defaultConfiguration.level = level;
+      }
     }
 
     const cleanMsg = redactEvidence(
-      `${f.title} [${f.verification}] (${(f.tools || []).join(', ')}) — ${(f.evidence && f.evidence.summary) || ''}`
+      `${safeTitle} [${f.verification || 'static-only'}] (${(f.tools || []).join(', ')}) — ${(f.evidence && f.evidence.summary) || ''}`
     ).text;
 
     const locations = [];
     if (f.location && f.location.file) {
+      const startLine = Math.max(1, Number(f.location.line) || 1);
+      const colRaw = f.location.startColumn ?? f.location.column;
+      const startColumn = Number.isInteger(Number(colRaw)) && Number(colRaw) >= 1 ? Number(colRaw) : null;
+      const endLine = f.location.endLine && Number(f.location.endLine) >= startLine
+        ? Number(f.location.endLine)
+        : null;
       locations.push({
         physicalLocation: {
           artifactLocation: { uri: f.location.file },
           region: {
-            startLine: Math.max(1, Number(f.location.line) || 1),
-            ...(f.location.endLine && f.location.endLine >= (f.location.line || 1)
-              ? { endLine: Number(f.location.endLine) }
-              : {}),
+            startLine,
+            ...(startColumn ? { startColumn } : {}),
+            ...(endLine ? { endLine } : {}),
           },
         },
       });
@@ -71,17 +101,17 @@ function emitSarifDocument({
 
     results.push({
       ruleId,
-      level: severityToSarifLevel(f.severity),
+      level,
       message: { text: sanitizeText(cleanMsg, 600) },
       partialFingerprints: {
-        primaryLocationLineHash: f.fingerprint,
+        primaryLocationLineHash: f.fingerprint || fallbackFingerprint(ruleId, f),
       },
       locations,
       properties: {
-        tinfoilId: f.id,
-        severity: f.severity,
-        status: f.status,
-        verification: f.verification,
+        tinfoilId: f.id || 'TF-000',
+        severity: f.severity || 'info',
+        status: f.status || 'open',
+        verification: f.verification || 'static-only',
         cwe: f.cwe || [],
         owasp: f.owasp || [],
         cvss: (f.cvss && f.cvss.score) ?? 0,

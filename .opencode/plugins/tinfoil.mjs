@@ -26,20 +26,60 @@ function resolvePackageRoot() {
 
 const pkgRoot = resolvePackageRoot();
 const { readRegularFileBounded } = require(path.join(pkgRoot, 'lib', 'fs-safe.js'));
-const { defaultAlterEgo, normalizeAlterEgo, normalizeLevel, rules, detectCrewEnsemble, formatEnsembleRules } = require(path.join(pkgRoot, 'hooks', 'lib.js'));
+const {
+  defaultAlterEgo,
+  defaultLevel,
+  normalizeAlterEgo,
+  normalizeLevel,
+  recordGuardBlock,
+  readGuardStats,
+  stateDir,
+  rules,
+  detectCrewEnsemble,
+  formatEnsembleRules,
+} = require(path.join(pkgRoot, 'hooks', 'lib.js'));
 const { parseCommand } = require(path.join(pkgRoot, 'hooks', 'prompt.js'));
+const { evaluateGuard } = require(path.join(pkgRoot, 'hooks', 'guard.js'));
 const { formatPeerContext } = require(path.join(pkgRoot, 'hooks', 'peer-bridge.js'));
 const activation = require(path.join(pkgRoot, 'hooks', 'activation.js'));
 
-let sessionLevel = 'off'; // Standalone Standby by default
-let sessionPersona = defaultAlterEgo();
+const SKILL_COMMANDS = [
+  'tinfoil-audit',
+  'tinfoil-surface',
+  'tinfoil-dast',
+  'tinfoil-ingest',
+  'tinfoil-reverify',
+  'tinfoil-report',
+  'tinfoil-memory',
+];
 
-function assembleContextPayload(workspaceRoot = process.cwd()) {
-  const act = activation.resolveActivation('tinfoil', 'opencode-default', process.env);
-  const effLevel = sessionLevel !== 'off' ? sessionLevel : (act.active ? act.level : 'off');
-  if (!effLevel || effLevel === 'off') return '';
-  const ensembleInfo = detectCrewEnsemble('tinfoil', workspaceRoot, process.env);
-  const blocks = [formatEnsembleRules(rules(effLevel, sessionPersona), ensembleInfo)];
+function resolveSessionId(evt, env = process.env) {
+  return String(
+    (evt && (evt.session_id || evt.sessionID || evt.sessionId)) ||
+    (env && env.OPENCODE_SESSION_ID) ||
+    'opencode-default'
+  );
+}
+
+function resolveEffectiveState(sessionId = 'opencode-default', env = process.env) {
+  const act = activation.resolveActivation('tinfoil', sessionId, env, {
+    personaStateDir: stateDir(env),
+    defaultLevelFn: defaultLevel,
+  });
+  const persona = activation.resolveSessionPersona('tinfoil', sessionId, env, defaultAlterEgo);
+  return {
+    active: Boolean(act.active),
+    mode: act.mode,
+    level: act.active ? act.level : 'off',
+    persona,
+  };
+}
+
+export function assembleContextPayload(workspaceRoot = process.cwd(), sessionId = 'opencode-default', env = process.env) {
+  const st = resolveEffectiveState(sessionId, env);
+  if (!st.active || !st.level || st.level === 'off') return '';
+  const ensembleInfo = detectCrewEnsemble('tinfoil', workspaceRoot, env);
+  const blocks = [formatEnsembleRules(rules(st.level, st.persona), ensembleInfo)];
   try {
     const peerBlock = formatPeerContext(workspaceRoot);
     if (peerBlock) blocks.push(peerBlock);
@@ -47,7 +87,78 @@ function assembleContextPayload(workspaceRoot = process.cwd()) {
   return blocks.join('\n\n');
 }
 
-function loadBundledSkills() {
+export function handleOpenCodeCommand(rawCommand, opts = {}) {
+  const env = opts.env || process.env;
+  const cwd = opts.cwd || process.cwd();
+  const sessionId = opts.sessionId || resolveSessionId(opts, env);
+  const parsed = parseCommand(rawCommand);
+  if (!parsed) return '';
+
+  if (parsed.type === 'enable') {
+    const lvl = normalizeLevel(parsed.level) || 'full';
+    activation.writePersonaSessionState('tinfoil', sessionId, { enabled: true, level: lvl, oneShot: false }, env);
+    return `TinFoil level set to ${lvl}.`;
+  }
+  if (parsed.type === 'disable') {
+    activation.writePersonaSessionState('tinfoil', sessionId, { enabled: false, oneShot: false }, env);
+    return 'TinFoil returned to Standby mode (read-only fence paused for this session).';
+  }
+  if (parsed.type === 'alter-ego') {
+    const ego = normalizeAlterEgo(parsed.persona) || 'pete';
+    activation.writePersonaSessionState('tinfoil', sessionId, { persona: ego }, env);
+    return `TinFoil alter-ego switched to ${ego === 'petra' ? 'Paranoid Petra' : 'Paranoid Pete'}.`;
+  }
+  if (parsed.type === 'status') {
+    const st = resolveEffectiveState(sessionId, env);
+    const stats = readGuardStats(env);
+    const egoLabel = st.persona === 'petra' ? 'Paranoid Petra' : 'Paranoid Pete';
+    let peer = '';
+    try { peer = formatPeerContext(cwd); } catch { peer = ''; }
+    return `TinFoil (${egoLabel}) · mode=${st.mode} · level=${st.level} · guardBlocks=${stats.total}${peer ? `\n${peer}` : ''}`;
+  }
+  if (parsed.type === 'crew-on') {
+    activation.writeCrewSessionState(sessionId, { enabled: true, level: parsed.level || 'full' }, env);
+    return '';
+  }
+  if (parsed.type === 'crew-off') {
+    activation.writeCrewSessionState(sessionId, { enabled: false }, env);
+    return '';
+  }
+  if (parsed.type === 'one-shot' || parsed.type === 'skill') {
+    const cur = resolveEffectiveState(sessionId, env);
+    const fallback = defaultLevel(env) !== 'off' ? defaultLevel(env) : 'full';
+    const lvl = cur.active && cur.level !== 'off' ? cur.level : fallback;
+    activation.writePersonaSessionState('tinfoil', sessionId, { oneShot: true, oneShotLevel: lvl }, env);
+    return assembleContextPayload(cwd, sessionId, env);
+  }
+  return '';
+}
+
+export function enforceToolGuard(input = {}, output = {}, opts = {}) {
+  const env = opts.env || process.env;
+  const sessionId = opts.sessionId || resolveSessionId(input, env);
+  const st = resolveEffectiveState(sessionId, env);
+  if (!st.active || st.level === 'off') return { allow: true };
+
+  const toolName = String(
+    (input && (input.tool || input.tool_name || input.toolName || input.name)) || ''
+  );
+  const rawArgs =
+    (output && output.args && typeof output.args === 'object' ? output.args : null) ||
+    (input && input.args && typeof input.args === 'object' ? input.args : null) ||
+    (input && input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : null) ||
+    (input && input.input && typeof input.input === 'object' ? input.input : null) ||
+    {};
+  const cwd = (input && input.cwd) || (output && output.cwd) || opts.cwd || process.cwd();
+  const res = evaluateGuard(toolName, rawArgs, { cwd, env });
+  if (!res.allow) {
+    recordGuardBlock(sessionId, res.kind || 'blocked', cwd, env);
+    throw new Error(res.reason || 'Blocked by TinFoil read-only / DAST guard.');
+  }
+  return res;
+}
+
+export function loadBundledSkills() {
   const rootSkillsDir = path.join(pkgRoot, 'skills');
   let entries;
   try {
@@ -88,19 +199,39 @@ export default {
         registry.add({
           name: 'tinfoil',
           description: 'Configure TinFoil AppSec mode (on|off|lite|full|paranoid|pete|petra|status)',
-          execute: async ({ prompt }) => {
-            const parsed = parseCommand(`/tinfoil ${(prompt && prompt.text) || ''}`);
-            if (!parsed) return;
-            if (parsed.type === 'enable') sessionLevel = normalizeLevel(parsed.level) || 'full';
-            else if (parsed.type === 'disable') sessionLevel = 'off';
-            else if (parsed.type === 'alter-ego') sessionPersona = normalizeAlterEgo(parsed.persona) || 'pete';
-            else if (parsed.type === 'one-shot' || parsed.type === 'skill') sessionLevel = sessionLevel === 'off' ? 'full' : sessionLevel;
+          execute: async (arg) => {
+            const rawText = typeof arg === 'string'
+              ? arg
+              : typeof arg?.prompt === 'string'
+                ? arg.prompt
+                : (arg?.prompt?.text || arg?.args || arg?.text || '');
+            const sid = resolveSessionId(arg, process.env);
+            const cwd = (arg && arg.cwd) || process.cwd();
+            return handleOpenCodeCommand(`/tinfoil ${rawText}`.trim(), { sessionId: sid, cwd, env: process.env });
           },
         });
+        for (const skillName of SKILL_COMMANDS) {
+          registry.add({
+            name: skillName,
+            description: `Run TinFoil skill (${skillName})`,
+            execute: async (arg) => {
+              const rawText = typeof arg === 'string'
+                ? arg
+                : typeof arg?.prompt === 'string'
+                  ? arg.prompt
+                  : (arg?.prompt?.text || arg?.args || arg?.text || '');
+              const sid = resolveSessionId(arg, process.env);
+              const cwd = (arg && arg.cwd) || process.cwd();
+              return handleOpenCodeCommand(`/${skillName} ${rawText}`.trim(), { sessionId: sid, cwd, env: process.env });
+            },
+          });
+        }
       });
     }
     const appendSystemContext = (evt) => {
-      const payload = assembleContextPayload(process.cwd());
+      const sid = resolveSessionId(evt, process.env);
+      const cwd = (evt && evt.cwd) || process.cwd();
+      const payload = assembleContextPayload(cwd, sid, process.env);
       if (payload && Array.isArray(evt?.system)) {
         evt.system.push({ type: 'text', text: payload });
       }
@@ -108,6 +239,12 @@ export default {
     if (hostCtx?.session?.hook) {
       await hostCtx.session.hook('context', appendSystemContext);
       await hostCtx.session.hook('compaction', appendSystemContext);
+      await hostCtx.session.hook('idle', (evt) => {
+        activation.clearPersonaOneShot('tinfoil', resolveSessionId(evt, process.env), process.env);
+      });
+    }
+    if (hostCtx?.tool?.hook) {
+      await hostCtx.tool.hook('before', (input, output) => enforceToolGuard(input, output, { env: process.env }));
     }
   },
 
@@ -119,11 +256,22 @@ export default {
         const rootSkillsDir = path.join(pkgRoot, 'skills');
         if (!cfg.skills.paths.includes(rootSkillsDir)) cfg.skills.paths.push(rootSkillsDir);
       },
-      'experimental.chat.system.transform': async (_req, res) => {
-        const payload = assembleContextPayload(process.cwd());
+      'experimental.chat.system.transform': async (req, res) => {
+        const sid = resolveSessionId(req, process.env);
+        const cwd = (req && req.cwd) || process.cwd();
+        const payload = assembleContextPayload(cwd, sid, process.env);
         if (!payload || !Array.isArray(res?.system)) return;
         if (res.system.length > 0) res.system[res.system.length - 1] += '\n\n' + payload;
         else res.system.push(payload);
+      },
+      'tool.execute.before': async (input, output) => {
+        enforceToolGuard(input, output, { env: process.env });
+      },
+      event: async ({ event } = {}) => {
+        if (event && event.type === 'session.idle') {
+          const sid = resolveSessionId(event.properties || event, process.env);
+          activation.clearPersonaOneShot('tinfoil', sid, process.env);
+        }
       },
     };
   },

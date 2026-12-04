@@ -9,10 +9,29 @@ const {
   MAX_FINDINGS,
   assertSafeXml,
   buildCanonicalFinding,
+  decodeXmlText,
   extractXmlBlocks,
   extractXmlTagText,
 } = require('../common');
 const { writeAtomicNoFollow } = require('../../../lib/fs-safe');
+
+const MAX_BURP_TRACE_BYTES = 1024 * 1024; // 1 MiB cap per decoded raw HTTP trace
+
+function capDecodedTrace(rawReq, isBase64) {
+  if (isBase64) {
+    const cleanB64 = String(rawReq || '').replace(/\s+/g, '');
+    const maxB64Chars = Math.ceil((MAX_BURP_TRACE_BYTES * 4) / 3) + 4;
+    const boundedB64 = cleanB64.length > maxB64Chars ? cleanB64.slice(0, maxB64Chars) : cleanB64;
+    const buf = Buffer.from(boundedB64, 'base64');
+    return buf.length > MAX_BURP_TRACE_BYTES
+      ? buf.subarray(0, MAX_BURP_TRACE_BYTES).toString('utf8')
+      : buf.toString('utf8');
+  }
+  const buf = Buffer.from(String(rawReq || ''), 'utf8');
+  return buf.length > MAX_BURP_TRACE_BYTES
+    ? buf.subarray(0, MAX_BURP_TRACE_BYTES).toString('utf8')
+    : buf.toString('utf8');
+}
 
 function ingestBurpXmlText(rawText, options = {}) {
   assertSafeXml(rawText, 'Burp Suite XML report');
@@ -33,12 +52,11 @@ function ingestBurpXmlText(rawText, options = {}) {
     const reqBlocks = extractXmlBlocks(inner, 'request');
     if (reqBlocks.length > 0 && options.rawDir) {
       const b = reqBlocks[0];
-      const decoded = b.attrs.base64 === 'true'
-        ? Buffer.from(b.inner.trim(), 'base64').toString('utf8')
-        : b.inner;
+      const rawReq = decodeXmlText(b.inner);
+      const decoded = capDecodedTrace(rawReq, b.attrs.base64 === 'true');
       const hash = crypto.createHash('sha256').update(decoded).digest('hex').slice(0, 12);
       const rawFile = path.join(options.rawDir, `burp-trace-${i + 1}-${hash}.txt`);
-      writeAtomicNoFollow(rawFile, decoded, 'Burp raw trace', 0o600);
+      writeAtomicNoFollow(rawFile, decoded, 'Burp raw trace', 0o600, options.stopDir || options.rawDir);
       rawRef = `.security-audit/raw/burp-trace-${i + 1}-${hash}.txt`;
     }
 
