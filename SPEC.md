@@ -233,6 +233,10 @@ Must pass `Crew/scripts/validate-manifests.js --repo .`:
 - `AGENTS.md <= 110` lines and byte-identical to `skills/tinfoil/SKILL.md` body; solo empty `hooks/session-start.js <= 1,100` tokens.
 - Zero local paths or secrets in any tracked file.
 
+### 3.6 Git Commits, Trailer & Release Notes Policy
+- **Mandatory Commit Notes & `Crew:` Trailer:** Every git commit MUST have a clear subject line, a concise bulleted body covering what changed and how it was verified (never bare 1-line commits), and end with a single-line `Crew:` trailer (e.g. `Crew: TinFoil <https://thecrewis.here/tinfoil>`, or `plan.gitTrailer` during a FlashMob run). Skip the trailer ONLY if explicitly opted out via `CREW_GIT_TRAILERS=0` or `"gitTrailers": false`.
+- **Mandatory Explicit Release Notes:** Every tag / GitHub Release MUST include explicit written Markdown release notes (`gh release create vX.Y.Z --title "vX.Y.Z" --notes "..."` or `--notes-file`) covering `## What's Changed`, highlights, commits included, verification results, and a `**Full Changelog**` compare link. **NEVER** rely on bare `gh release create --generate-notes` alone.
+
 ---
 
 ## 4. Verification & Acceptance Criteria
