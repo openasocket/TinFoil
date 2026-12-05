@@ -14,7 +14,7 @@ Trace entry-to-sink invocation chains (`[ENTRY] -> [HOP/GUARD] -> [SINK]`) deter
 Run:
 
 ```bash
-node engine/cli.js graph --repo . --out security-audit
+tinfoil graph --repo . --out security-audit
 ```
 
 `engine/attack-graph.js` automatically fuses every available workspace data source and fills all gaps when some or none are installed:

@@ -14,6 +14,8 @@ const { ingestSqlmapText } = require('./adapters/sqlmap');
 const { ingestNiktoWapitiText } = require('./adapters/nikto-wapiti');
 const { ingestSbomJsonText } = require('./adapters/sbom');
 const { ingestTestReceiptText } = require('./adapters/test-receipt');
+const { ingestTrufflehogText } = require('./adapters/trufflehog');
+const { ingestBanditJsonText } = require('./adapters/bandit');
 
 function looksLikeJson(trimmed) {
   return trimmed.startsWith('{') || /^\[\s*(?:[{"\d\-[\]]|true|false|null|\])/.test(trimmed);
@@ -40,6 +42,8 @@ function detectFormat(rawText, hint = '') {
       if (/"version"\s*:\s*"2\.1\.0"/.test(trimmed) || /sarif/i.test(trimmed)) return 'sarif';
     }
     if (/"template-id"\s*:/.test(trimmed)) return 'nuclei';
+    if (/"DetectorName"\s*:/.test(trimmed) && (/"SourceMetadata"\s*:/.test(trimmed) || /"DetectorType"\s*:/.test(trimmed))) return 'trufflehog';
+    if (/"results"\s*:\s*\[/.test(trimmed) && (/"test_id"\s*:/.test(trimmed) || /"issue_severity"\s*:/.test(trimmed) || /"generated_at"\s*:[\s\S]*"metrics"\s*:/.test(trimmed))) return 'bandit';
     if (/"@programName"\s*:\s*"[^"]*ZAP"|"site"\s*:\s*[\[{]|"sites"\s*:\s*\[/i.test(trimmed)) return 'zap';
     if (/"bomFormat"\s*:\s*"CycloneDX"|"spdxVersion"\s*:/.test(trimmed)) return 'sbom';
     if (/"SchemaVersion"\s*:\s*2/.test(trimmed) && /"Results"\s*:\s*\[/.test(trimmed)) return 'sbom';
@@ -58,6 +62,9 @@ function detectFormat(rawText, hint = '') {
 
   if (/^\s*\{[^\r\n]*"template-id"\s*:/m.test(trimmed)) {
     return 'nuclei';
+  }
+  if (/^\s*\{[^\r\n]*"DetectorName"\s*:/m.test(trimmed)) {
+    return 'trufflehog';
   }
   if (/Parameter:\s*[^\s(]+\s*\(/i.test(trimmed) || /back-end DBMS:/i.test(trimmed) || /^"?Target URL"?\s*,\s*"?Place"?\s*,\s*"?Parameter"?/im.test(trimmed)) {
     return 'sqlmap';
@@ -94,7 +101,13 @@ function ingestText(rawText, options = {}) {
     case 'cyclonedx':
     case 'spdx':
     case 'trivy':
-    case 'grype': return ingestSbomJsonText(rawText, options);
+    case 'grype':
+    case 'syft': return ingestSbomJsonText(rawText, options);
+    case 'trufflehog':
+    case 'trufflehog-json':
+    case 'trufflehog-jsonl': return ingestTrufflehogText(rawText, options);
+    case 'bandit':
+    case 'bandit-json': return ingestBanditJsonText(rawText, options);
     case 'test-receipt':
     case 'junit':
     case 'jest':
