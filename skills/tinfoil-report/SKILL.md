@@ -11,7 +11,7 @@ Generate the complete, auditable security deliverable package from correlated ca
 
 ## Procedure
 
-1. **Generate Complete Suite:** Run `node engine/cli.js report --in <scan-or-sarif> --out security-audit --persona <pete|petra>` to emit:
+1. **Generate Complete Suite:** Run `tinfoil report --in <scan-or-sarif> --out security-audit --persona <pete|petra>` to emit:
    - `security-audit/findings.sarif` (SARIF 2.1.0 with git stamp & DAST attestation reference)
    - `security-audit/findings.json` (Canonical Finding Schema register)
    - `security-audit/findings.csv` (Formula-injection-hardened spreadsheet register)

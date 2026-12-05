@@ -24,27 +24,28 @@ const SCANNER_CATALOG = Object.freeze({
   // SAST
   semgrep: { category: 'sast', binaries: ['semgrep'], format: 'sarif' },
   codeql: { category: 'sast', binaries: ['codeql'], format: 'sarif' },
-  bandit: { category: 'sast', binaries: ['bandit'], format: 'sarif' },
+  bandit: { category: 'sast', binaries: ['bandit'], format: 'bandit-json' },
   gosec: { category: 'sast', binaries: ['gosec'], format: 'sarif' },
   // SCA & Supply Chain
   trivy: { category: 'sca', binaries: ['trivy'], format: 'sarif' },
   grype: { category: 'sca', binaries: ['grype'], format: 'sarif' },
+  syft: { category: 'sca', binaries: ['syft'], format: 'sbom' },
   'osv-scanner': { category: 'sca', binaries: ['osv-scanner'], format: 'sarif' },
   // Secrets
   gitleaks: { category: 'secrets', binaries: ['gitleaks'], format: 'sarif' },
-  trufflehog: { category: 'secrets', binaries: ['trufflehog'], format: 'json' },
+  trufflehog: { category: 'secrets', binaries: ['trufflehog'], format: 'trufflehog-jsonl', writesToStdout: true },
   // IaC
   checkov: { category: 'iac', binaries: ['checkov'], format: 'sarif' },
-  hadolint: { category: 'iac', binaries: ['hadolint'], format: 'sarif' },
+  hadolint: { category: 'iac', binaries: ['hadolint'], format: 'sarif', writesToStdout: true },
   // DAST (requires dast-gate.js authorization!)
-  nuclei: { category: 'dast', binaries: ['nuclei'], format: 'jsonl', requiresDastGate: true },
-  zap: { category: 'dast', binaries: ['zap-baseline.py', 'zap.sh', 'zaproxy'], format: 'json', requiresDastGate: true },
-  schemathesis: { category: 'dast', binaries: ['schemathesis', 'st'], format: 'junit', requiresDastGate: true },
-  ffuf: { category: 'dast', binaries: ['ffuf'], format: 'json', requiresDastGate: true },
-  dalfox: { category: 'dast', binaries: ['dalfox'], format: 'json', requiresDastGate: true },
-  sqlmap: { category: 'dast', binaries: ['sqlmap'], format: 'json', requiresDastGate: true },
-  nikto: { category: 'dast', binaries: ['nikto'], format: 'json', requiresDastGate: true },
-  wapiti: { category: 'dast', binaries: ['wapiti'], format: 'json', requiresDastGate: true },
+  nuclei: { category: 'dast', binaries: ['nuclei'], format: 'nuclei-jsonl', requiresDastGate: true },
+  zap: { category: 'dast', binaries: ['zap-baseline.py', 'zap.sh', 'zaproxy'], format: 'zap', requiresDastGate: true },
+  schemathesis: { category: 'dast', binaries: ['schemathesis', 'st'], format: 'schemathesis', requiresDastGate: true },
+  ffuf: { category: 'dast', binaries: ['ffuf'], format: 'ffuf', requiresDastGate: true },
+  dalfox: { category: 'dast', binaries: ['dalfox'], format: 'dalfox', requiresDastGate: true },
+  sqlmap: { category: 'dast', binaries: ['sqlmap'], format: 'sqlmap', requiresDastGate: true },
+  nikto: { category: 'dast', binaries: ['nikto'], format: 'nikto', requiresDastGate: true },
+  wapiti: { category: 'dast', binaries: ['wapiti'], format: 'wapiti', requiresDastGate: true },
 });
 
 function findBinary(binName, env = process.env, options = {}) {
@@ -102,13 +103,14 @@ function formatNotChecked(missing = []) {
   return missing.map((m) => `${m.id} (not installed on PATH)`);
 }
 
-function buildDastArgs(toolId, targetUrl, auth, outFile) {
+function buildDastArgs(toolId, targetUrl, auth, outFile, scannerOptions = {}) {
   const rpsNum = Math.max(1, Number((auth && auth.maxRps) || 5) || 5);
   const maxMinNum = Math.max(1, Number((auth && auth.maxDurationMinutes) || 30) || 30);
   const rps = String(rpsNum);
   const maxMin = String(maxMinNum);
   const mode = (auth && auth.mode) || 'active-safe';
   const excludedPaths = Array.isArray(auth && auth.excludedPaths) ? auth.excludedPaths : [];
+  const opts = scannerOptions && typeof scannerOptions === 'object' ? scannerOptions : {};
 
   if (mode === 'passive' && ACTIVE_ONLY_DAST_TOOLS.has(toolId)) {
     const err = new Error(`Active-only DAST scanner "${toolId}" is forbidden under passive mode authorization`);
@@ -133,18 +135,42 @@ function buildDastArgs(toolId, targetUrl, auth, outFile) {
         '-no-interactsh',
         '-disable-update-check',
         '-max-host-error', '10',
+        '-silent',
+        '-no-color',
       ];
-      if (mode === 'passive') {
+      if (Number.isInteger(opts.timeoutSeconds) && opts.timeoutSeconds > 0) {
+        args.push('-timeout', String(opts.timeoutSeconds));
+      }
+      const templates = Array.isArray(opts.templates)
+        ? opts.templates
+        : (opts.templates ? [opts.templates] : []);
+      for (const tpl of templates) {
+        if (typeof tpl === 'string' && tpl.trim()) {
+          args.push('-t', tpl.trim());
+        }
+      }
+      if (mode === 'passive' && templates.length === 0) {
         args.push('-tags', 'exposure,misconfig,tech,ssl,headers');
       }
       return args;
     }
-    case 'ffuf':
-      return ['-u', `${targetUrl.replace(/\/$/, '')}/FUZZ`, '-o', outFile, '-of', 'json', '-rate', rps, '-maxtime', String(maxMinNum * 60)];
+    case 'ffuf': {
+      const args = ['-u', `${targetUrl.replace(/\/$/, '')}/FUZZ`, '-o', outFile, '-of', 'json', '-rate', rps, '-maxtime', String(maxMinNum * 60)];
+      if (typeof opts.wordlist === 'string' && opts.wordlist.trim()) {
+        args.push('-w', opts.wordlist.trim());
+      }
+      return args;
+    }
     case 'dalfox':
-      return ['url', targetUrl, '--format', 'json', '--output', outFile, '--delay', String(Math.ceil(1000 / rpsNum)), '--no-color', '--follow-redirects=false'];
-    case 'zap':
+      // Dalfox does not follow redirects unless --follow-redirects is passed; avoid invalid --follow-redirects=false
+      return ['url', targetUrl, '--format', 'json', '--output', outFile, '--delay', String(Math.ceil(1000 / rpsNum)), '--no-color'];
+    case 'zap': {
+      const binName = String(opts.binaryName || '').toLowerCase();
+      if (binName === 'zap.sh' || binName === 'zaproxy') {
+        return ['-cmd', '-quickurl', targetUrl, '-quickout', outFile];
+      }
       return ['-t', targetUrl, '-J', outFile, '-m', maxMin];
+    }
     case 'nikto':
       return ['-h', targetUrl, '-Format', 'json', '-output', outFile, '-maxtime', `${maxMin}m`, '-nofollowredirects'];
     case 'wapiti': {
@@ -189,16 +215,19 @@ function buildDastArgs(toolId, targetUrl, auth, outFile) {
   }
 }
 
-function buildStaticScannerArgs(toolId, repoRoot, outFile) {
+function buildStaticScannerArgs(toolId, repoRoot, outFile, scannerOptions = {}) {
+  const opts = scannerOptions && typeof scannerOptions === 'object' ? scannerOptions : {};
   switch (toolId) {
     case 'semgrep':
       return ['scan', '--config', 'auto', '--sarif', '--output', outFile, '--metrics=off', repoRoot];
     case 'codeql':
-      return ['database', 'analyze', path.join(path.dirname(outFile), 'codeql-db'), '--format=sarif-latest', `--output=${outFile}`];
+      return ['database', 'analyze', opts.codeqlDb || path.join(path.dirname(outFile), 'codeql-db'), '--format=sarif-latest', `--output=${outFile}`];
     case 'trivy':
       return ['fs', '--format', 'sarif', '--output', outFile, '--quiet', repoRoot];
     case 'grype':
       return [`dir:${repoRoot}`, '-o', 'sarif', '--file', outFile, '-q'];
+    case 'syft':
+      return ['scan', `dir:${repoRoot}`, '-o', `cyclonedx-json=${outFile}`];
     case 'gitleaks':
       return ['detect', '--source', repoRoot, '--report-format', 'sarif', '--report-path', outFile, '--no-banner', '--redact'];
     case 'trufflehog':
@@ -206,13 +235,13 @@ function buildStaticScannerArgs(toolId, repoRoot, outFile) {
     case 'osv-scanner':
       return ['scan', '--format', 'sarif', '--output', outFile, '-r', repoRoot];
     case 'bandit':
-      return ['-r', repoRoot, '-f', 'sarif', '-o', outFile];
+      return ['-r', repoRoot, '-f', 'json', '-o', outFile];
     case 'gosec':
       return ['-fmt=sarif', `-out=${outFile}`, './...'];
     case 'checkov':
       return ['-d', repoRoot, '-o', 'sarif', '--output-file-path', path.dirname(outFile)];
     case 'hadolint':
-      return ['-f', 'sarif', path.join(repoRoot, 'Dockerfile')];
+      return ['-f', 'sarif', opts.dockerfile || path.join(repoRoot, 'Dockerfile')];
     default:
       throw new Error(`Unsupported static scanner ID: ${toolId}`);
   }
@@ -301,6 +330,32 @@ function writeRawCapture(repoRoot, fileName, content) {
   };
 }
 
+function findSqlmapOutputFile(outDir, targetUrl) {
+  try {
+    const host = new URL(targetUrl).hostname;
+    const hostDir = path.join(outDir, host);
+    for (const candidate of [path.join(hostDir, 'log'), path.join(hostDir, 'results.csv')]) {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+    }
+    if (fs.existsSync(outDir)) {
+      const csvFiles = fs.readdirSync(outDir).filter((f) => f.endsWith('.csv')).sort();
+      if (csvFiles.length > 0) return path.join(outDir, csvFiles[0]);
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+const ALLOWED_FINDING_EXIT_CODES = Object.freeze({
+  gitleaks: new Set([1]),
+  bandit: new Set([1]),
+  trufflehog: new Set([183]),
+  hadolint: new Set([1]),
+  checkov: new Set([1]),
+  'osv-scanner': new Set([1]),
+  gosec: new Set([1]),
+  zap: new Set([1, 2]),
+});
+
 async function runScanner({
   toolId,
   repoRoot = process.cwd(),
@@ -308,6 +363,7 @@ async function runScanner({
   outFile,
   scopePath = null,
   attestationPath = null,
+  scannerOptions = {},
   timeoutMs = 120000,
   maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
   env = process.env,
@@ -346,9 +402,55 @@ async function runScanner({
     };
   }
 
+  const opts = {
+    ...(scannerOptions && typeof scannerOptions === 'object' ? scannerOptions : {}),
+    binaryName: path.basename(toolInfo.binary),
+  };
+
+  // Pre-flight checks when executing real binaries so missing prerequisites fail cleanly
+  if (spawnFn === spawnSync) {
+    if (toolId === 'ffuf' && (!opts.wordlist || !fs.existsSync(opts.wordlist))) {
+      return {
+        ok: false,
+        skipped: true,
+        toolId,
+        reason: 'ffuf requires an existing wordlist (--wordlist <path>)',
+        auth,
+      };
+    }
+    if (toolId === 'codeql') {
+      const dbDir = opts.codeqlDb || path.join(path.dirname(outFile), 'codeql-db');
+      if (!fs.existsSync(dbDir)) {
+        return {
+          ok: false,
+          skipped: true,
+          toolId,
+          reason: 'codeql requires a pre-built CodeQL database (--codeql-db <dir>)',
+          auth,
+        };
+      }
+    }
+    if (toolId === 'hadolint') {
+      const dockerfile = opts.dockerfile || path.join(repoRoot, 'Dockerfile');
+      if (!fs.existsSync(dockerfile)) {
+        return {
+          ok: false,
+          skipped: true,
+          toolId,
+          reason: 'no Dockerfile found for hadolint',
+          auth,
+        };
+      }
+    }
+  }
+
   const args = spec.requiresDastGate
-    ? buildDastArgs(toolId, auth.targetUrl, auth, outFile)
-    : buildStaticScannerArgs(toolId, repoRoot, outFile);
+    ? buildDastArgs(toolId, auth.targetUrl, auth, outFile, opts)
+    : buildStaticScannerArgs(toolId, repoRoot, outFile, opts);
+
+  if (outFile) {
+    fs.mkdirSync(path.dirname(outFile), { recursive: true, mode: 0o700 });
+  }
 
   const res = runCommand(toolInfo.binary, args, {
     cwd: repoRoot,
@@ -358,11 +460,39 @@ async function runScanner({
     spawnFn,
   });
 
-  const allowedFindingExit = (toolId === 'gitleaks' && res.status === 1) || (toolId === 'bandit' && res.status === 1);
+  // Normalize stdout-emitting or directory-emitting scanners onto outFile with 0o600 mode
+  if (outFile) {
+    const outDir = path.dirname(outFile);
+    if (spec.writesToStdout && typeof res.stdout === 'string' && res.stdout.trim()) {
+      writeAtomicNoFollow(outFile, res.stdout, `${toolId} stdout capture`, 0o600, outDir);
+    } else if (toolId === 'checkov' && !fs.existsSync(outFile)) {
+      const checkovSarif = path.join(outDir, 'results_sarif.sarif');
+      if (fs.existsSync(checkovSarif)) {
+        writeAtomicNoFollow(outFile, fs.readFileSync(checkovSarif, 'utf8'), 'checkov sarif capture', 0o600, outDir);
+      }
+    } else if (toolId === 'sqlmap' && !fs.existsSync(outFile) && auth && auth.targetUrl) {
+      const sqlmapOut = findSqlmapOutputFile(outDir, auth.targetUrl);
+      if (sqlmapOut) {
+        writeAtomicNoFollow(outFile, fs.readFileSync(sqlmapOut, 'utf8'), 'sqlmap capture', 0o600, outDir);
+      }
+    } else if (toolId === 'nuclei' && !res.error && res.status === 0 && !fs.existsSync(outFile)) {
+      // Nuclei omits creating -o when 0 findings match; materialize an empty 0o600 JSONL receipt
+      writeAtomicNoFollow(outFile, '', 'nuclei clean capture', 0o600, outDir);
+    }
+    if (fs.existsSync(outFile)) {
+      try { fs.chmodSync(outFile, 0o600); } catch { /* ignore on win32 */ }
+    }
+  }
+
+  const allowedCodes = ALLOWED_FINDING_EXIT_CODES[toolId];
+  const allowedFindingExit = Boolean(allowedCodes && allowedCodes.has(res.status));
+  const outFileExists = Boolean(outFile && fs.existsSync(outFile));
+
   return {
     ok: !res.error && (res.status === 0 || allowedFindingExit),
     skipped: false,
     toolId,
+    format: spec.format,
     binary: toolInfo.binary,
     args,
     status: res.status,
@@ -374,6 +504,7 @@ async function runScanner({
     stdoutTruncated: res.stdoutTruncated,
     stderrTruncated: res.stderrTruncated,
     outFile,
+    outFileExists,
     auth,
   };
 }

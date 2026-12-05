@@ -707,6 +707,32 @@ function formatUsage() {
   ].join('\n');
 }
 
+function syncCliShim(home, opts) {
+  const binDir = path.join(home, '.local', 'bin');
+  const isWin = process.platform === 'win32';
+  const shimPath = path.join(binDir, isWin ? 'tinfoil.cmd' : 'tinfoil');
+  const cliPath = path.join(ROOT, 'engine', 'cli.js');
+  const content = isWin
+    ? `@echo off\r\nnode "${cliPath}" %*\r\n`
+    : `#!/usr/bin/env sh\nexec node "${cliPath}" "$@"\n`;
+
+  if (opts.dryRun) {
+    return {
+      targetPath: shimPath,
+      action: `would install CLI shim ${shimPath}`,
+    };
+  }
+  fs.mkdirSync(binDir, { recursive: true });
+  writeAtomicNoFollow(shimPath, content, 'tinfoil CLI shim', isWin ? 0o644 : 0o755, home);
+  if (!isWin) {
+    try { fs.chmodSync(shimPath, 0o755); } catch { /* ignore */ }
+  }
+  return {
+    targetPath: shimPath,
+    action: `installed CLI shim ${shimPath}`,
+  };
+}
+
 function syncAllHarnesses(options = {}) {
   const env = options.env || process.env;
   const dryRun = Boolean(options.dryRun);
@@ -765,6 +791,7 @@ function syncAllHarnesses(options = {}) {
   }
 
   const presence = registerPersonaPresence({ env, dryRun });
+  const cliShim = syncCliShim(home, opts);
 
   return {
     persona: PLUGIN_ID,
@@ -773,6 +800,7 @@ function syncAllHarnesses(options = {}) {
     dryRun,
     selectedHarnesses,
     presence,
+    cliShim,
     errors,
     results,
   };
@@ -791,6 +819,9 @@ function formatSyncReport(report) {
   lines.push('─'.repeat(86));
   const updated = report.results.filter((r) => r.detected && !r.error).length;
   lines.push(`  Harnesses detected: ${updated} / ${report.results.length}`);
+  if (report.cliShim && report.cliShim.targetPath) {
+    lines.push(`  CLI Binary        : ${report.cliShim.action}`);
+  }
   if (report.presence && report.presence.targetPath) {
     lines.push(`  Crew Registry     : ${report.presence.action}`);
   }

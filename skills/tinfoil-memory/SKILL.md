@@ -11,10 +11,10 @@ Manage TinFoil's strictly censored, enclave-aware private memory namespace (`$CR
 
 ## Subcommands
 
-- **`inspect` (default):** List pinned security preferences (preferred scanners, compliance frameworks, waiver policies, default alter-ego) stored under `$CREW_CONFIG_DIR/memory/agents/tinfoil/`.
-- **`pin <preference>`:** Record a durable, strictly censored AppSec preference (e.g., preferred SARIF rulesets, compliance target such as SOC 2 / HIPAA / CMMC, or default `pete`/`petra` alter-ego). Rejects any input containing URLs, IPs, emails, local paths, tokens, or raw scanner output (`RT-GATE-01`).
-- **`edit` / `forget <key>`:** Update or remove an existing pinned memory entry atomically (`O_NOFOLLOW`, `0o600`).
-- **`reset`:** Clear all entries in TinFoil's private memory namespace after explicit user confirmation.
+- **`inspect` (default):** Run `tinfoil memory inspect` to list pinned security preferences (preferred scanners, compliance frameworks, waiver policies, default alter-ego) stored under `$CREW_CONFIG_DIR/memory/agents/tinfoil/memory.json`.
+- **`pin <preference>`:** Run `tinfoil memory pin --key <key> --value "<preference>"` to record a durable, strictly censored AppSec preference. Rejects any input containing URLs, IPs, emails, local paths, tokens, or raw scanner output (`RT-GATE-01`).
+- **`edit` / `forget <key>`:** Run `tinfoil memory edit --key <key> --value "<new>"` or `tinfoil memory forget --key <key>` (`O_NOFOLLOW`, `0o600`).
+- **`reset`:** Run `tinfoil memory reset --confirm` after explicit user confirmation.
 
 ## Security Rules
 

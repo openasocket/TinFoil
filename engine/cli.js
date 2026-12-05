@@ -10,12 +10,25 @@ const {
   loadAndValidateScopeConfig,
   verifyAttestation,
 } = require('./dast-gate');
-const { detectInstalledScanners, formatNotChecked } = require('./runner');
+const {
+  SCANNER_CATALOG,
+  detectInstalledScanners,
+  formatNotChecked,
+  runScanner,
+} = require('./runner');
 const { ingestFile } = require('./ingest');
 const { correlateFindings, reverifyFindings } = require('./correlate');
 const { emitAllArtifacts } = require('./emit');
 const { buildAttackSurfaceGraph, writeAttackSurfaceArtifacts } = require('./attack-graph');
+const {
+  inspectMemory,
+  pinMemory,
+  editMemory,
+  forgetMemory,
+  resetMemory,
+} = require('./memory');
 const { readPeerContext } = require('../hooks/peer-bridge');
+const { checkCrewStoreJson } = require('../lib/censor');
 const { readJsonObjectBounded, resolveContainedPath } = require('../lib/fs-safe');
 
 const TEST_RECEIPT_FORMATS = new Set(['junit-xml', 'test-receipt-json', 'jest-json', 'pytest-json']);
@@ -61,6 +74,13 @@ function parseArgs(argv = []) {
     repo: process.cwd(),
     outDir: 'security-audit',
     inputs: [],
+    scanners: [],
+    templates: [],
+    wordlist: null,
+    dockerfile: null,
+    codeqlDb: null,
+    timeoutMs: 120000,
+    ingest: false,
     format: '',
     target: '',
     scope: null,
@@ -75,6 +95,14 @@ function parseArgs(argv = []) {
     maxDepth: 8,
     maxPaths: 500,
     json: false,
+    // memory & waive options
+    subAction: '',
+    key: '',
+    value: '',
+    confirm: false,
+    findingId: '',
+    reason: '',
+    expires: '',
   };
 
   for (let i = 1; i < argv.length; i += 1) {
@@ -82,6 +110,13 @@ function parseArgs(argv = []) {
     if (a === '--repo' && argv[i + 1]) opts.repo = path.resolve(argv[++i]);
     else if (a === '--out' && argv[i + 1]) opts.outDir = argv[++i];
     else if (a === '--in' && argv[i + 1]) opts.inputs.push(argv[++i]);
+    else if (a === '--scanner' && argv[i + 1]) opts.scanners.push(...argv[++i].split(',').filter(Boolean));
+    else if (a === '--templates' && argv[i + 1]) opts.templates.push(...argv[++i].split(',').filter(Boolean));
+    else if (a === '--wordlist' && argv[i + 1]) opts.wordlist = argv[++i];
+    else if (a === '--dockerfile' && argv[i + 1]) opts.dockerfile = argv[++i];
+    else if (a === '--codeql-db' && argv[i + 1]) opts.codeqlDb = argv[++i];
+    else if (a === '--timeout' && argv[i + 1]) opts.timeoutMs = Math.min(600000, Math.max(1000, Number(argv[++i]) || 120000));
+    else if (a === '--ingest') opts.ingest = true;
     else if (a === '--format' && argv[i + 1]) opts.format = argv[++i];
     else if (a === '--target' && argv[i + 1]) opts.target = argv[++i];
     else if (a === '--scope' && argv[i + 1]) opts.scope = argv[++i];
@@ -96,21 +131,31 @@ function parseArgs(argv = []) {
     else if (a === '--human-confirmed') opts.humanConfirmed = true;
     else if (a === '--rainmaker') opts.rainmaker = true;
     else if (a === '--json') opts.json = true;
+    else if (a === '--key' && argv[i + 1]) opts.key = argv[++i];
+    else if (a === '--value' && argv[i + 1]) opts.value = argv[++i];
+    else if (a === '--confirm') opts.confirm = true;
+    else if (a === '--id' && argv[i + 1]) opts.findingId = argv[++i];
+    else if (a === '--reason' && argv[i + 1]) opts.reason = argv[++i];
+    else if (a === '--expires' && argv[i + 1]) opts.expires = argv[++i];
+    else if (!a.startsWith('-') && !opts.subAction) opts.subAction = a;
   }
   return opts;
 }
 
 function usage() {
   return [
-    'Usage: node engine/cli.js <command> [options]',
+    'Usage: node engine/cli.js <command> [options]  (or: tinfoil <command> [options])',
     '',
     'Commands:',
     '  tools         Detect installed SAST/SCA/DAST scanners on PATH (never auto-installs)',
     '  graph         Build multi-source code-flow & attack-surface execution graph (alias: surface)',
+    '  scan          Run installed SAST/SCA/DAST scanner(s) safely via runner.js (--scanner <id|static> [--ingest])',
     '  dast-check    Verify DAST target scope & cryptographic attestation (--target <url>)',
-    '  dast-attest   Issue immutable DAST Authorization Attestation (--human-confirmed required)',
+    '  dast-attest   Issue immutable DAST Authorization Attestation (human terminal only, --human-confirmed)',
     '  ingest        Ingest SARIF / webapp scanner reports, correlate with graph & Crew peers, emit artifacts',
     '  reverify      Update existing findings.json with targeted post-fix scan/test receipts',
+    '  waive         Record a time-bounded, censored waiver on an existing finding (--id --reason --expires)',
+    '  memory        Manage TinFoil private enclave memory (inspect|pin|edit|forget|reset)',
     '  help          Show this usage text',
   ].join('\n');
 }
@@ -288,6 +333,196 @@ async function runCli(argv = process.argv.slice(2)) {
     });
 
     return { exitCode: 0, data: { ...emitted, transitions: rev.transitions } };
+  }
+
+  if (opts.cmd === 'scan' || opts.cmd === 'run') {
+    const detected = detectInstalledScanners(process.env);
+    let requested = opts.scanners.slice();
+    if (requested.length === 0 || requested.includes('auto') || requested.includes('static')) {
+      requested = Object.keys(detected.available).filter((id) => !SCANNER_CATALOG[id].requiresDastGate);
+    }
+
+    const rawDir = resolveContainedPath(opts.repo, '.security-audit/raw', 'Tier 2 raw directory');
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    const runs = [];
+    const producedInputs = [];
+
+    for (const toolId of requested) {
+      const spec = SCANNER_CATALOG[toolId];
+      if (!spec) {
+        return { exitCode: 2, error: `Unknown scanner tool "${toolId}"` };
+      }
+      const ext = (spec.format === 'nuclei-jsonl' || spec.format === 'trufflehog-jsonl')
+        ? 'jsonl'
+        : (spec.format === 'sarif' ? 'sarif' : (spec.format === 'schemathesis' ? 'xml' : 'json'));
+      const outTarget = resolveContainedPath(rawDir.absPath, `${toolId}-${ts}.${ext}`, `${toolId} raw output`);
+
+      try {
+        const res = await runScanner({
+          toolId,
+          repoRoot: opts.repo,
+          targetUrl: opts.target || null,
+          outFile: outTarget.absPath,
+          scopePath: opts.scope,
+          attestationPath: opts.attestation,
+          timeoutMs: opts.timeoutMs,
+          scannerOptions: {
+            templates: opts.templates,
+            wordlist: opts.wordlist,
+            dockerfile: opts.dockerfile,
+            codeqlDb: opts.codeqlDb,
+          },
+        });
+        runs.push({
+          toolId: res.toolId,
+          ok: res.ok,
+          skipped: res.skipped,
+          reason: res.reason || null,
+          status: res.status,
+          timedOut: Boolean(res.timedOut),
+          error: res.error || null,
+          outFileRel: res.outFileExists ? path.posix.join('.security-audit/raw', outTarget.relPosix) : null,
+          format: res.format || spec.format,
+        });
+        if (!res.skipped && res.outFileExists) {
+          producedInputs.push({ absPath: outTarget.absPath, format: res.format || spec.format });
+        }
+      } catch (err) {
+        return {
+          exitCode: err.exitCode || 2,
+          error: err.message,
+          approvalPrompt: err.approvalPrompt || null,
+        };
+      }
+    }
+
+    let emitted = null;
+    if (opts.ingest) {
+      const rawFindings = [];
+      const scannersRun = new Set();
+      for (const item of producedInputs) {
+        const parsed = ingestFile(item.absPath, { format: item.format });
+        rawFindings.push(...parsed.findings);
+        for (const t of parsed.tools || []) scannersRun.add(t);
+      }
+      const peer = readPeerContext(opts.repo);
+      const attackSurface = opts.noGraph
+        ? null
+        : buildAttackSurfaceGraph(opts.repo, {
+            maxDepth: opts.maxDepth,
+            maxPaths: opts.maxPaths,
+            skipRustyGraphify: opts.skipRustyGraphify,
+          });
+      const correlated = correlateFindings(rawFindings, {
+        neckbeard: peer.neckbeard,
+        edgelord: peer.edgelord,
+        vibesRiskByFile: peer.vibesRiskByFile,
+        attackSurface,
+      });
+      const dastAttestation = loadExistingDastAttestation(opts.repo, opts.outDir, opts.attestation, opts.scope);
+      emitted = emitAllArtifacts({
+        repoRoot: opts.repo,
+        outDir: opts.outDir,
+        findings: correlated.findings,
+        scannersRun: [...scannersRun],
+        notChecked: formatNotChecked(detected.missing),
+        neckbeard: peer.neckbeard,
+        attackSurface,
+        dastAttestation,
+        persona: opts.persona,
+        appendRainmaker: opts.rainmaker,
+      });
+    }
+
+    return {
+      exitCode: 0,
+      data: {
+        runs,
+        notChecked: formatNotChecked(detected.missing),
+        ...(emitted ? { emitted } : {}),
+      },
+    };
+  }
+
+  if (opts.cmd === 'memory') {
+    try {
+      const action = (opts.subAction || 'inspect').toLowerCase();
+      if (action === 'inspect' || action === 'list') {
+        return { exitCode: 0, data: inspectMemory(process.env) };
+      }
+      if (action === 'pin') {
+        return { exitCode: 0, data: pinMemory(opts.key, opts.value, process.env) };
+      }
+      if (action === 'edit') {
+        return { exitCode: 0, data: editMemory(opts.key, opts.value, process.env) };
+      }
+      if (action === 'forget' || action === 'delete') {
+        return { exitCode: 0, data: forgetMemory(opts.key, process.env) };
+      }
+      if (action === 'reset') {
+        return { exitCode: 0, data: resetMemory({ confirmed: opts.confirm, env: process.env }) };
+      }
+      return { exitCode: 2, error: `Unknown memory action: ${action} (expected inspect|pin|edit|forget|reset)` };
+    } catch (err) {
+      return { exitCode: err.exitCode || 2, error: err.message };
+    }
+  }
+
+  if (opts.cmd === 'waive') {
+    if (!opts.findingId || !opts.reason || !opts.expires) {
+      return { exitCode: 2, error: 'waive requires --id <TF-XXX>, --reason <text>, and --expires <ISO-8601-UTC>' };
+    }
+    const expMs = Date.parse(opts.expires);
+    if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+      return { exitCode: 2, error: 'waive --expires must be a valid future ISO-8601 timestamp' };
+    }
+    const waiver = {
+      reason: String(opts.reason).trim(),
+      expiresAtUtc: new Date(expMs).toISOString(),
+      approvedBy: opts.approvedBy ? String(opts.approvedBy).trim() : 'human-operator',
+      createdAtUtc: new Date().toISOString(),
+    };
+    const censorViolation = checkCrewStoreJson(waiver);
+    if (censorViolation) {
+      return {
+        exitCode: 2,
+        error: `RT-GATE-01 rejected waiver (${censorViolation.kind} at ${censorViolation.path}): remove URLs, IPs, emails, local paths, or secrets from waiver fields`,
+      };
+    }
+
+    const priorTarget = resolveContainedPath(opts.repo, path.join(opts.outDir, 'findings.json'), 'prior findings.json');
+    const priorDoc = readJsonObjectBounded(priorTarget.absPath, 32 * 1024 * 1024, 'prior findings.json', priorTarget.root);
+    const findings = Array.isArray(priorDoc.findings) ? priorDoc.findings : [];
+    const target = findings.find((f) => f && f.id === opts.findingId);
+    if (!target) {
+      return { exitCode: 2, error: `Finding "${opts.findingId}" not found in ${path.posix.join(opts.outDir, 'findings.json')}` };
+    }
+    target.status = 'waived';
+    target.waiver = waiver;
+    delete target.waiverExpired;
+
+    const peer = readPeerContext(opts.repo);
+    const attackSurface = opts.noGraph
+      ? null
+      : buildAttackSurfaceGraph(opts.repo, {
+          maxDepth: opts.maxDepth,
+          maxPaths: opts.maxPaths,
+          skipRustyGraphify: opts.skipRustyGraphify,
+        });
+    const dastAttestation = loadExistingDastAttestation(opts.repo, opts.outDir, opts.attestation, opts.scope);
+    const emitted = emitAllArtifacts({
+      repoRoot: opts.repo,
+      outDir: opts.outDir,
+      findings,
+      scannersRun: Array.isArray(priorDoc.scannersRun) ? priorDoc.scannersRun : [],
+      notChecked: Array.isArray(priorDoc.notChecked) ? priorDoc.notChecked : [],
+      neckbeard: peer.neckbeard,
+      attackSurface,
+      dastAttestation,
+      persona: opts.persona,
+      appendRainmaker: opts.rainmaker,
+    });
+    return { exitCode: 0, data: { waived: opts.findingId, waiver, emitted } };
   }
 
   return { exitCode: 1, error: `Unknown command: ${opts.cmd}` };
