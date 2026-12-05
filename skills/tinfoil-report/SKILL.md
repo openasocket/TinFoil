@@ -15,8 +15,10 @@ Generate the complete, auditable security deliverable package from correlated ca
    - `security-audit/findings.sarif` (SARIF 2.1.0 with git stamp & DAST attestation reference)
    - `security-audit/findings.json` (Canonical Finding Schema register)
    - `security-audit/findings.csv` (Formula-injection-hardened spreadsheet register)
-   - `security-audit/threat-model.md` (STRIDE matrix + Mermaid DFD seeded from `.neckbeard.json`)
-   - `security-audit/security-report.html` & `security-audit/security-report.pdf` (Dark-only executive/technical report with embedded `assets/seal.svg`)
+   - `security-audit/attack-surface.json` & `security-audit/attack-graph.mmd` (Entry-to-sink attack graph, emitted by default unless `--no-graph`)
+   - `security-audit/threat-model.md` (STRIDE matrix + embedded Mermaid entry-to-sink attack graph when paths exist, falling back to `.neckbeard.json` DFD otherwise)
+   - `security-audit/security-report.html` (Dark-only executive/technical HTML report with embedded `assets/seal.svg`)
+   - `security-audit/security-report.pdf` (Deterministic zero-dep PDF 1.4 plain-text summary; up to 42 findings inline, no embedded SVG)
    - `security-audit/remediation-handoff.md` (NeckBeard `/neckbeard-rerun`-compatible handoff)
    - `.tinfoil.json` (Strictly censored Tier 1 Crew index)
 2. **Verify Compliance Posture:** Confirm zero secrets/URLs/IPs/local paths leaked into `.tinfoil.json`, and include explicit `Not checked:` disclosures for any unavailable scanner or unverified static-only class.

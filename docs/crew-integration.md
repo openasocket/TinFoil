@@ -10,8 +10,10 @@ This guide is the locked bidirectional integration contract between **`TinFoil`*
 |---|---|---|---|---|
 | `.neckbeard.json` | **NeckBeard** | TinFoil, EdgeLord, PropellerHead, RainMaker | Yes (default `shared: true`) | Strict (no URLs, IPs, emails, paths, secrets) |
 | `.tinfoil.json` | **TinFoil** | NeckBeard, EdgeLord, RedLine, RainMaker | Yes (default `shared: true`) | Strict (no URLs, IPs, emails, paths, secrets) |
-| `.security-audit/raw/**` & `dast-scope.local.json` | **TinFoil** | TinFoil only | **Never** (git-ignored) | Raw local evidence (`0o600`) |
+| `.security-audit/raw/**` | **TinFoil** | TinFoil only | **Never** (git-ignored) | Raw local evidence (`0o600`) |
+| `.security-audit/dast-scope.local.json` & `dast-authorization-attestation.{json,md}` | **Human operator only** (model/tool writes hard-blocked by `hooks/guard.js` under RT-02) | TinFoil (`engine/dast-gate.js`), Human, RedLine | `dast-scope.local.json`: **Never** (git-ignored); attestation receipts: User choice | Contains target origins (`0o600` local scope; never copied into `.tinfoil.json`) |
 | `security-audit/**` (deliverables) | **TinFoil** | Human, CI, RedLine, NeckBeard (`/neckbeard-rerun`) | User choice | Redacted tokens/cookies/secrets |
+| `$CREW_CONFIG_DIR/memory/agents/tinfoil/memory.json` | **TinFoil** | TinFoil | **Never** (local user config dir) | Strict (no URLs, IPs, emails, paths, secrets) |
 | `.rainmaker-inbox.jsonl` | Append: Any Crew peer; Drain: **RainMaker** | All Crew peers | Yes | Strict (`< 4096B`, LF-only, censored) |
 | `.ai-audit/**` | **VIBES CLI** (`vibes`/`vibecheck`/`vibetrace`) | NeckBeard, TinFoil, all Crew peers (RO) | Yes | Immutable provenance |
 
@@ -28,13 +30,14 @@ Before running its own reconnaissance, `TinFoil`'s `hooks/peer-bridge.js` reads 
 |---|---|---|
 | `boundaries.external.ingress` (`http-in`, `cli-in`, `webhook-in`) | Identifies exposed entry points to prioritize SAST rules and seed DAST route discovery & source-to-URL mapping | Lightweight regex route & entry-point scan |
 | `boundaries.external.egress` (`http-out`) | Targets SSRF (`CWE-918`) and TLS/redirect verification checks | Regex outbound HTTP client scan |
-| `boundaries.external.supply` (`ci`) | Targets CI workflow permission, secret-exposure, and action-pinning checks | Scan `.github/workflows/**`, `Dockerfile`, lockfiles |
+| `boundaries.external.supply` (`ci`) | Targets CI workflow permission, secret-exposure, and action-pinning checks | Covered by installed IaC/SCA scanners (`checkov`, `hadolint`, `trivy`, `grype`, `osv-scanner`) — not the zero-dep source fallback in `engine/attack-graph.js` (which scans 16 source code extensions) |
 | `boundaries.internal` (`auth`, `data`, `exec`, `ai`) | Maps privileged sinks (`sql`, `fs`, `proc`, `serde`, `crypto`, `env`, `ai`) to relevant CWE families and Semgrep/CodeQL rulesets | Built-in sink pattern scan |
-| `[ext] -> [int]` bridges (files in both `external` and `internal`) | Highest-priority SAST/DAST verification targets; sets `location.bridge = true` in canonical findings | Computed locally from fallback boundary scan |
+| `[ext] -> [int]` bridges (files in both `external` and `internal`) | Highest-priority SAST/DAST verification targets; sets `location.isBridge = true` in canonical findings (`engine/correlate.js`) and `bridge: true` in `.tinfoil.json` and SARIF `properties` | Computed locally from fallback boundary scan |
 | `architecture.modules` & `architecture.flows` | Auto-seeds the STRIDE threat model and Mermaid Data-Flow Diagram (`security-audit/threat-model.md`) | Directory-level module/import graph scan |
-| `load` & `boundaryLoad` | Calibrates safe DAST rate-limit ceilings and highlights DoS/rate-limit gaps | Conservative defaults (`maxRps: 5`) |
+| `load` | `hooks/peer-bridge.js` reads `load` only (not `boundaryLoad`) to display in the 1-line peer status banner; DAST rate-limit ceilings are NOT auto-calibrated from `.neckbeard.json` | `engine/dast-gate.js` defaults (`maxRps: 10` loopback / `maxRps: 5` remote scope) |
 
 TinFoil also opportunistically reads:
+- **`rustygraphify-out/graph.json` (RustyGraphify):** Read-only opportunistic ingestion by `engine/attack-graph.js` (bounded `<= 24 MiB`, symlink-safe) to enrich code-flow & reachability paths when present.
 - **`.ai-audit/annotations.jsonl` (VIBES):** Boosts priority for files with PRISM `risk_score >= 0.60` (bounded read, no symlink follow).
 - **`.edgelord.json` (EdgeLord):** Imports open red-team breaches as corroborating evidence so TinFoil does not re-fuzz already-proven exploits.
 
@@ -93,7 +96,7 @@ sequenceDiagram
   TF-->>NB: Reads .neckbeard.json (targets SAST/DAST & seeds STRIDE DFD)
   TF->>TF: Runs SAST/SCA/DAST, correlates, verifies, emits SARIF/HTML/PDF/handoff
   TF->>TF: Writes censored .tinfoil.json (open verified findings)
-  TF->>RM: Appends sanitized critical/high proposals to .rainmaker-inbox.jsonl
+  TF->>RM: Appends sanitized critical/high proposals to .rainmaker-inbox.jsonl (when --rainmaker is passed)
   User->>NB: Fix findings from security-audit/remediation-handoff.md
   NB-->>TF: Reads .tinfoil.json at SessionStart + prioritizes files
   NB->>NB: Writes minimal root fix + hostile unit test
@@ -123,10 +126,10 @@ sequenceDiagram
 To guarantee `NeckBeard/hooks/surface.js` and `NeckBeard/hooks/audit-plan.js` parse `.tinfoil.json` cleanly without future drift, TinFoil MUST preserve these exact field names and constraints:
 
 - `persona`: `"pete"` | `"petra"`
-- `counts`: `{ critical, high, medium, low, dastVerified }` (non-negative integers)
+- `counts`: `{ critical, high, medium, low, dastVerified, sastVerified, staticOnly, waived }` (non-negative integers; NeckBeard reads `critical`, `high`, `medium`, `low`, and `dastVerified`)
 - `findings[]`: array (capped `<= 5,000`), each object containing:
   - `file`: repo-relative POSIX path (`src/routes/orders.js`, never leading `/`, never `..`, never backslashes, never control/bidi chars)
   - `severity`: `"critical"` | `"high"` | `"medium"` | `"low"`
-  - `status`: `"open"` | `"in-remediation"` | `"verified-fixed"` | `"resolved"` | `"waived"` | `"false-positive"`
-  - `verification`: `"dast-confirmed"` | `"sast-confirmed"` | `"test-confirmed"` | `"static-only"`
+  - `status`: `"open"` | `"in-remediation"` | `"verified-fixed"` | `"waived"` | `"false-positive"`
+  - `verification`: `"dast-confirmed"` | `"sast-confirmed"` | `"test-confirmed"` | `"static-only"` | `"unconfirmed"`
 - **Zero sensitive tokens anywhere in `.tinfoil.json`:** Must pass the same multi-view censorship regex as `NeckBeard/hooks/surface.js` (`checkCrewStoreJson`) — no `http://`, `https://`, IPv4, emails, internal hostnames, absolute local paths, or credential prefixes.
