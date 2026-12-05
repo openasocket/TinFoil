@@ -49,3 +49,8 @@ Optional severity attributes `medium=<N> low=<N>` may also be included inside th
   3. `$HOME/.config/crew/session-state` (or `%USERPROFILE%\.config\crew\session-state`) when `$HOME`/`USERPROFILE` is overridden away from `os.homedir()`,
   4. `<os.tmpdir()>/crew-sessions-<uid>` (fallback).
 - See [`docs/crew-integration.md`](docs/crew-integration.md) and [`SPEC.md`](SPEC.md) for full details.
+
+## 5. Git Commits, Trailer & Release Notes
+
+- **Always Include the `Crew:` Git Commit Trailer & Bulleted Commit Notes:** Every git commit authored by TinFoil MUST include a clear subject line, a concise bulleted body summarizing what changed and how it was verified (never bare 1-line commits without context), and a single-line `Crew:` trailer at the end — e.g. `Crew: TinFoil <https://thecrewis.here/tinfoil>` (or `plan.gitTrailer` during a FlashMob run; combine multiple personas on one line linking `https://thecrewis.here`). Skip the trailer ONLY when explicitly opted out via `CREW_GIT_TRAILERS=0` or `"gitTrailers": false` in `.crew.json` / `$CREW_CONFIG_DIR/registry.json`.
+- **Always Provide Explicit Written Release Notes:** Every git tag and GitHub Release MUST be published with explicit written Markdown release notes (`gh release create vX.Y.Z --title "vX.Y.Z" --notes "..."` or `--notes-file`) containing `## What's Changed`, highlights, commits included, verification results, and a `**Full Changelog**` compare link. **NEVER** rely on bare `gh release create --generate-notes` alone (GitHub omits direct-to-main commits and produces empty 1-line changelog links).

@@ -29,3 +29,8 @@ DAST scope: <loopback-only | remote-attested | not-run>
 Not checked: <explicit missing tools or unverified surfaces>
 Handoff: security-audit/remediation-handoff.md
 ```
+
+## Git Commits, Trailer & Release Notes
+
+- **Always Include `Crew:` Trailer & Commit Notes:** Every git commit authored or proposed by TinFoil MUST include a clear subject line, a concise bulleted body describing what changed and how it was verified (never bare 1-line commits), and a single-line `Crew:` trailer at the end (e.g. `Crew: TinFoil <https://thecrewis.here/tinfoil>`, or `plan.gitTrailer` during a FlashMob run). Skip the trailer ONLY when explicitly opted out via `CREW_GIT_TRAILERS=0` or `"gitTrailers": false`.
+- **Explicit Release Notes:** Every tag / GitHub Release MUST include explicit written Markdown release notes (`gh release create vX.Y.Z --title "vX.Y.Z" --notes "..."` or `--notes-file`) with `## What's Changed`, highlights, commits included, verification results, and a `**Full Changelog**` compare link. NEVER rely on bare `gh release create --generate-notes` alone.

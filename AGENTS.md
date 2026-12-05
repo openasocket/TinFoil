@@ -24,7 +24,7 @@ Formal AppSec & SAST/DAST Verification Auditor (`Paranoid Pete` / `Paranoid Petr
 
 Levels (`/tinfoil` `lite|full|paranoid|off`, alter-ego `pete|petra`). Skills: `/tinfoil-{audit,surface,dast,ingest,reverify,report,memory}`. Wire: `[TINFOIL-AUDIT id=<wire-id> ...]`, `[CREW-PUSHBACK]`, `[CREW-SYNC]`.
 
-## Git Commit Trailer
+## Git Commits, Trailer & Release Notes
 
-Enabled by default (skip if `CREW_GIT_TRAILERS=0` or `"gitTrailers": false` in `.crew.json` / `$CREW_CONFIG_DIR/registry.json`). When creating a git commit for work TinFoil contributed to, append **one** single-line `Crew:` trailer (strip the repeated `tinfoil-` skill prefix; omit root skill; omit persona URL for non-official DomainCraft unless registered; combine multiple personas on one line linking `https://thecrewis.here`):
-`Crew: TinFoil (<short-skill>)` or `Crew: TinFoil`
+- **Commit Notes & `Crew:` Trailer:** Every commit MUST have a clear subject, a concise bulleted body (what changed + verification), and a single-line `Crew:` trailer at the end (never bare 1-line commits) — e.g. `Crew: TinFoil <https://thecrewis.here/tinfoil>` (or `plan.gitTrailer` in FlashMob; combine personas with `https://thecrewis.here`). Skip trailer ONLY if `CREW_GIT_TRAILERS=0` or `"gitTrailers": false`.
+- **Explicit Release Notes:** Every tag/GitHub Release MUST use explicit Markdown notes (`gh release create vX.Y.Z --title "vX.Y.Z" --notes "..."` or `--notes-file`) with `## What's Changed`, highlights, commits, verification, and `**Full Changelog**` compare link. NEVER use bare `--generate-notes` alone.
