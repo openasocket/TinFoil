@@ -34,6 +34,8 @@ const VALID_STATUSES = new Set([
 ]);
 
 const CWE_RE = /^CWE-(\d{1,5})$/i;
+const ADVISORY_SCAN_RE = /(?<![A-Za-z0-9])(CVE-\d{4}-\d{4,}|GHSA-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}|RUSTSEC-\d{4}-\d{4,}|OSV-[A-Za-z0-9][A-Za-z0-9-]{0,62})(?![A-Za-z0-9])/gi;
+const MAX_ADVISORIES_PER_FINDING = 64;
 
 function normalizeSeverity(raw, cvssScore = null) {
   const s = String(raw || '').trim().toLowerCase();
@@ -100,6 +102,93 @@ function normalizeCweList(rawList) {
     }
   }
   return out;
+}
+
+function normalizeAdvisoryIds(rawListOrText) {
+  const out = [];
+  const seen = new Set();
+
+  const scanString = (str) => {
+    if (typeof str !== 'string' || !str || out.length >= MAX_ADVISORIES_PER_FINDING) return;
+    ADVISORY_SCAN_RE.lastIndex = 0;
+    let m;
+    while ((m = ADVISORY_SCAN_RE.exec(str)) !== null) {
+      let token = m[1].toUpperCase();
+      if (token.startsWith('OSV-')) {
+        token = token.replace(/-+$/g, '');
+        const suffix = token.slice(4);
+        if (!suffix || !/\d/.test(suffix) || /^OSV-SCANNER(?:[-]|$)/.test(token)) {
+          continue;
+        }
+      }
+      if (!seen.has(token)) {
+        seen.add(token);
+        out.push(token);
+        if (out.length >= MAX_ADVISORIES_PER_FINDING) break;
+      }
+    }
+  };
+
+  const walk = (val, depth = 0) => {
+    if (val === null || val === undefined || depth > 4 || out.length >= MAX_ADVISORIES_PER_FINDING) return;
+    if (typeof val === 'string') {
+      scanString(val);
+    } else if (Array.isArray(val)) {
+      for (const item of val) {
+        walk(item, depth + 1);
+        if (out.length >= MAX_ADVISORIES_PER_FINDING) break;
+      }
+    }
+  };
+
+  walk(rawListOrText, 0);
+  return out;
+}
+
+function parsePurlPackageName(rawPurl) {
+  const s = sanitizeText(rawPurl, 240);
+  if (!/^pkg:[a-z0-9+.-]+\//i.test(s)) return '';
+  let body = s.replace(/^pkg:[a-z0-9+.-]+\//i, '');
+  if (!body || /^pkg:/i.test(body)) return '';
+  const hashIdx = body.indexOf('#');
+  if (hashIdx >= 0) body = body.slice(0, hashIdx);
+  const queryIdx = body.indexOf('?');
+  if (queryIdx >= 0) body = body.slice(0, queryIdx);
+  try {
+    body = decodeURIComponent(body);
+  } catch {
+    body = body.replace(/%40/gi, '@').replace(/%2F/gi, '/');
+  }
+  const atIdx = body.lastIndexOf('@');
+  const slashIdx = body.lastIndexOf('/');
+  if (atIdx > slashIdx && atIdx > 0) {
+    body = body.slice(0, atIdx);
+  }
+  if (/^pkg:/i.test(body)) return '';
+  return normalizePackageName(body);
+}
+
+function normalizePackageName(rawPkg) {
+  if (rawPkg === null || rawPkg === undefined || typeof rawPkg !== 'string') return '';
+  if (!rawPkg.trim()) return '';
+  const redacted = redactEvidence(rawPkg);
+  if (redacted.hadSecrets) return '';
+  let s = sanitizeText(redacted.text, 240);
+  if (!s) return '';
+  if (/^pkg:[a-z0-9+.-]+\//i.test(s)) {
+    return parsePurlPackageName(s);
+  }
+  const atIdx = s.lastIndexOf('@');
+  const slashIdx = s.lastIndexOf('/');
+  if (atIdx > slashIdx && atIdx > 0 && /^v?\d/i.test(s.slice(atIdx + 1))) {
+    s = s.slice(0, atIdx);
+  }
+  if (!s || s.length > 120) return '';
+  if (s.includes('://') || s.includes('..') || s.includes('\\') || s.startsWith('/')) return '';
+  if (s.indexOf('@', 1) !== -1) return '';
+  if (s.startsWith('@') && !/^@[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(s)) return '';
+  if (!/^[A-Za-z0-9@][A-Za-z0-9@._/:+-]{0,119}$/.test(s)) return '';
+  return s;
 }
 
 function inferOwaspFromCwe(cweList = []) {
@@ -205,6 +294,15 @@ function buildCanonicalFinding(raw = {}) {
   const redacted = redactEvidence(rawSummary);
   const rawRef = normalizeRepoRelPath((raw.evidence && raw.evidence.rawRef) || raw.rawRef || '');
 
+  const advisories = normalizeAdvisoryIds([
+    raw.advisories,
+    raw.cve,
+    raw.ruleId,
+    title,
+    redacted.text,
+  ]);
+  const packageName = normalizePackageName(raw.packageName || (loc && loc.packageName) || '');
+
   const fingerprint = raw.fingerprint && /^[0-9a-f]{64}$/.test(raw.fingerprint)
     ? raw.fingerprint
     : computeFindingFingerprint({ file, route, cwe, sink, param, title });
@@ -215,6 +313,8 @@ function buildCanonicalFinding(raw = {}) {
     title,
     cwe,
     owasp,
+    advisories,
+    packageName,
     cvss: {
       version: (raw.cvss && raw.cvss.version === '4.0') ? '4.0' : '3.1',
       score,
@@ -497,6 +597,9 @@ module.exports = {
   normalizeSeverity,
   defaultCvssForSeverity,
   normalizeCweList,
+  normalizeAdvisoryIds,
+  normalizePackageName,
+  parsePurlPackageName,
   inferOwaspFromCwe,
   inferSinkFromCwe,
   normalizeRoutePath,

@@ -6,13 +6,105 @@
 const {
   MAX_FINDINGS,
   buildCanonicalFinding,
+  normalizeAdvisoryIds,
   normalizeCweList,
+  normalizePackageName,
   parseBoundedJson,
+  parsePurlPackageName,
   readBoundedIngestText,
 } = require('./common');
 const { sanitizeText } = require('../../lib/censor');
 
 const DAST_TOOL_HINTS = /\b(zap|nuclei|burp|schemathesis|dalfox|sqlmap|wapiti|nikto|dast)\b/i;
+const SARIF_PURL_RE = /\bpkg:[a-z0-9+.-]+\/[^\s"'<>)]+/i;
+const SARIF_PKG_LABEL_RE = /(?:^|[\s(,;])(?:affected\s+|vulnerable\s+)?(?:package|dependency|crate)\s*[:=]\s*["'`]?([A-Za-z0-9@][A-Za-z0-9@._/:+-]{0,119})["'`]?/i;
+const SARIF_PKG_QUOTED_RE = /\b(?:package|dependency|crate)\s+["'`]([A-Za-z0-9@][A-Za-z0-9@._/:+-]{0,119})["'`]/i;
+const SARIF_PKG_AT_VER_RE = /\b(?:package|dependency|crate)\s+([A-Za-z0-9@][A-Za-z0-9@._/:+-]{0,119}@v?\d[A-Za-z0-9._+-]*)/i;
+
+function extractAdvisoriesFromBag(bag) {
+  if (!bag || typeof bag !== 'object') return [];
+  const raw = [];
+  for (const key of ['advisories', 'aliases', 'cve', 'cves', 'vulnerabilityId', 'id', 'tags', 'references', 'urls']) {
+    if (bag[key] !== undefined && bag[key] !== null) raw.push(bag[key]);
+  }
+  return normalizeAdvisoryIds(raw);
+}
+
+function extractPackageNameFromBag(bag) {
+  if (!bag || typeof bag !== 'object') return '';
+  for (const key of ['packageName', 'pkgName', 'PkgName', 'package', 'dependency', 'component', 'artifactName', 'crate', 'module', 'purl', 'packageUrl', 'PURL']) {
+    const val = bag[key];
+    if (typeof val === 'string') {
+      const norm = normalizePackageName(val);
+      if (norm) return norm;
+    } else if (val && typeof val === 'object') {
+      const nested = normalizePackageName(val.name || val.purl || val.packageName || '');
+      if (nested) return nested;
+    }
+  }
+  if (Array.isArray(bag.tags)) {
+    for (const tag of bag.tags) {
+      if (typeof tag !== 'string') continue;
+      const trimmed = tag.trim();
+      if (/^pkg:[a-z0-9+.-]+\//i.test(trimmed)) {
+        const fromPurl = parsePurlPackageName(trimmed);
+        if (fromPurl) return fromPurl;
+      }
+      const m = trimmed.match(/^(?:package|pkg|dependency|crate|module)\s*[:=]\s*(.+)$/i);
+      if (m) {
+        const norm = normalizePackageName(m[1]);
+        if (norm) return norm;
+      }
+    }
+  }
+  return '';
+}
+
+function extractPackageNameFromLocations(locations) {
+  if (!Array.isArray(locations)) return '';
+  for (const loc of locations) {
+    if (!loc || typeof loc !== 'object') continue;
+    const logicals = Array.isArray(loc.logicalLocations) ? loc.logicalLocations : [];
+    for (const ll of logicals) {
+      if (!ll || typeof ll !== 'object') continue;
+      const kind = String(ll.kind || '').trim().toLowerCase();
+      const fqn = typeof ll.fullyQualifiedName === 'string' ? ll.fullyQualifiedName.trim() : '';
+      const name = typeof ll.name === 'string' ? ll.name.trim() : '';
+      if (/^pkg:[a-z0-9+.-]+\//i.test(fqn)) {
+        const norm = parsePurlPackageName(fqn);
+        if (norm) return norm;
+      }
+      if (/^pkg:[a-z0-9+.-]+\//i.test(name)) {
+        const norm = parsePurlPackageName(name);
+        if (norm) return norm;
+      }
+      if (kind === 'package' || kind === 'dependency' || kind === 'library' || kind === 'component' || kind === 'crate') {
+        const norm = normalizePackageName(name || fqn);
+        if (norm) return norm;
+      }
+    }
+  }
+  return '';
+}
+
+function extractPackageNameFromText(...texts) {
+  for (const raw of texts) {
+    if (typeof raw !== 'string' || !raw) continue;
+    const purlMatch = raw.match(SARIF_PURL_RE);
+    if (purlMatch) {
+      const norm = parsePurlPackageName(purlMatch[0]);
+      if (norm) return norm;
+    }
+    for (const re of [SARIF_PKG_LABEL_RE, SARIF_PKG_QUOTED_RE, SARIF_PKG_AT_VER_RE]) {
+      const m = raw.match(re);
+      if (m && m[1]) {
+        const norm = normalizePackageName(m[1].replace(/[.,;:]+$/, ''));
+        if (norm) return norm;
+      }
+    }
+  }
+  return '';
+}
 
 function extractCwesFromBag(bag) {
   if (!bag || typeof bag !== 'object') return [];
@@ -113,9 +205,37 @@ function ingestSarifText(rawText, options = {}) {
         (rule.fullDescription && rule.fullDescription.text) ||
         title;
 
+      const advisories = normalizeAdvisoryIds([
+        ruleId,
+        rule.id,
+        rule.name,
+        extractAdvisoriesFromBag(resProps),
+        extractAdvisoriesFromBag(ruleProps),
+        res.message && res.message.text,
+        res.message && res.message.markdown,
+        rule.shortDescription && rule.shortDescription.text,
+        rule.fullDescription && rule.fullDescription.text,
+        rule.help && rule.help.text,
+        rule.helpUri,
+      ]);
+
+      const packageName =
+        extractPackageNameFromBag(resProps) ||
+        extractPackageNameFromBag(ruleProps) ||
+        extractPackageNameFromLocations(res.locations) ||
+        extractPackageNameFromText(
+          res.message && res.message.text,
+          res.message && res.message.markdown,
+          rule.shortDescription && rule.shortDescription.text,
+          rule.fullDescription && rule.fullDescription.text,
+          rule.help && rule.help.text
+        );
+
       findings.push(buildCanonicalFinding({
         title,
         cwe,
+        advisories,
+        packageName,
         cvssScore,
         severity: rawLevel,
         verification: explicitVer,
