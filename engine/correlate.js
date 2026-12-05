@@ -7,8 +7,285 @@ const {
   VERIFICATION_ORDER,
   buildCanonicalFinding,
   computeFindingFingerprint,
+  normalizeAdvisoryIds,
+  normalizePackageName,
 } = require('./ingest/common');
 const { normalizeRepoRelPath, sanitizeText } = require('../lib/censor');
+const { REACHABILITY_FACTORS, computeReachabilityFactor } = require('./attack-graph');
+const { resolvePackageReachability } = require('./sbom-reach');
+const { BUILTIN_CWE_CAPEC_CORE } = require('./datasets');
+
+const VEX_PRIORITY = Object.freeze({
+  affected: 3,
+  under_investigation: 2,
+  not_affected: 1,
+});
+
+function getMapOrObj(collection, key) {
+  if (!collection || !key) return null;
+  if (collection instanceof Map) {
+    return collection.has(key) ? collection.get(key) : null;
+  }
+  if (typeof collection === 'object' && Object.prototype.hasOwnProperty.call(collection, key)) {
+    return collection[key];
+  }
+  return null;
+}
+
+function lookupExploitIntelForFinding(finding, datasetIntel) {
+  const intel = datasetIntel && typeof datasetIntel === 'object' ? datasetIntel : null;
+  const seedAdvisories = normalizeAdvisoryIds([
+    finding && finding.advisories,
+    finding && finding.title,
+  ]);
+  const visited = new Set();
+  const queue = [...seedAdvisories];
+
+  let kev = false;
+  let kevDueDate = '';
+  let epss = null;
+  let osvMatched = false;
+  const extraCwes = new Set();
+
+  const recordKev = (entry) => {
+    if (!entry) return;
+    kev = true;
+    const due = typeof entry === 'string'
+      ? sanitizeText(entry, 32)
+      : sanitizeText((entry.dueDate || entry.kevDueDate || ''), 32);
+    if (due && (!kevDueDate || due < kevDueDate)) {
+      kevDueDate = due;
+    }
+    if (entry && Array.isArray(entry.cwes)) {
+      for (const c of entry.cwes) {
+        if (typeof c === 'string' && c.trim()) extraCwes.add(c.trim().toUpperCase());
+      }
+    }
+  };
+
+  const recordEpss = (rawVal) => {
+    const num = typeof rawVal === 'number'
+      ? rawVal
+      : (rawVal && typeof rawVal === 'object' ? Number(rawVal.epss) : NaN);
+    if (!Number.isFinite(num)) return;
+    const clamped = Math.max(0, Math.min(1, Math.round(num * 100000) / 100000));
+    if (epss === null || clamped > epss) epss = clamped;
+  };
+
+  const recordOsv = (entry) => {
+    if (!entry || typeof entry !== 'object') return;
+    osvMatched = true;
+    if (Array.isArray(entry.cwes)) {
+      for (const c of entry.cwes) {
+        if (typeof c === 'string' && c.trim()) extraCwes.add(c.trim().toUpperCase());
+      }
+    }
+    const aliases = normalizeAdvisoryIds([entry.id, entry.aliases]);
+    for (const al of aliases) {
+      if (!visited.has(al)) queue.push(al);
+    }
+  };
+
+  if (intel) {
+    // Check package-level OSV matches first so GHSA/CVE aliases can feed KEV/EPSS lookups
+    const normPkg = normalizePackageName(finding && finding.packageName);
+    if (normPkg && intel.osvByPackage) {
+      const pkgEntries = getMapOrObj(intel.osvByPackage, normPkg.toLowerCase()) ||
+        getMapOrObj(intel.osvByPackage, normPkg);
+      if (Array.isArray(pkgEntries) && pkgEntries.length > 0) {
+        if (seedAdvisories.length === 0) {
+          for (const rec of pkgEntries) recordOsv(rec);
+        } else {
+          const seedSet = new Set(seedAdvisories);
+          for (const rec of pkgEntries) {
+            const recIds = normalizeAdvisoryIds([rec && rec.id, rec && rec.aliases]);
+            if (recIds.some((id) => seedSet.has(id))) {
+              recordOsv(rec);
+            }
+          }
+        }
+      }
+    }
+
+    while (queue.length > 0 && visited.size < 64) {
+      const adv = queue.shift();
+      if (!adv || visited.has(adv)) continue;
+      visited.add(adv);
+
+      const isCve = /^CVE-\d{4}-\d{4,}$/i.test(adv);
+      if (isCve) {
+        if (typeof intel.lookupCve === 'function') {
+          const hit = intel.lookupCve(adv);
+          if (hit) {
+            if (hit.kev) recordKev(hit.kevEntry || { dueDate: hit.kevDueDate || '' });
+            if (hit.epss !== null && hit.epss !== undefined) recordEpss(hit.epss);
+            if (hit.osv) recordOsv(hit.osv);
+          }
+        } else {
+          const kevHit = getMapOrObj(intel.kevByCve, adv);
+          if (kevHit) recordKev(kevHit);
+          const epssHit = getMapOrObj(intel.epssByCve, adv);
+          if (epssHit !== null && epssHit !== undefined) recordEpss(epssHit);
+        }
+      }
+
+      if (typeof intel.lookupAdvisory === 'function') {
+        const osvHit = intel.lookupAdvisory(adv);
+        if (osvHit) recordOsv(osvHit);
+      } else {
+        const osvHit = getMapOrObj(intel.osvById, adv);
+        if (osvHit) recordOsv(osvHit);
+      }
+    }
+  }
+
+  // Resolve CWE -> CAPEC mappings (synced bundle or built-in OWASP core fallback)
+  const allCwes = [...new Set([...(Array.isArray(finding && finding.cwe) ? finding.cwe : []), ...extraCwes])];
+  let capec = [];
+  if (intel && typeof intel.lookupCapecForCwes === 'function') {
+    capec = intel.lookupCapecForCwes(allCwes);
+  } else {
+    const capSet = new Set();
+    for (const cwe of allCwes) {
+      const fromIntel = intel && intel.cweToCapec ? getMapOrObj(intel.cweToCapec, cwe) : null;
+      const list = Array.isArray(fromIntel) ? fromIntel : BUILTIN_CWE_CAPEC_CORE[cwe];
+      if (Array.isArray(list)) {
+        for (const cap of list) {
+          if (typeof cap === 'string' && cap.trim()) capSet.add(cap.trim().toUpperCase());
+        }
+      }
+    }
+    capec = [...capSet].sort();
+  }
+
+  return { kev, kevDueDate, epss, osvMatched, capec };
+}
+
+function resolveEffectiveReachabilityFactor(finding, { hasAttackGraph = false } = {}) {
+  const ver = finding && finding.verification;
+  const reach = finding && finding.reachability;
+  if (reach && typeof reach === 'object') {
+    if (reach.unreachableStatic && (ver === 'dast-confirmed' || ver === 'test-confirmed')) {
+      return REACHABILITY_FACTORS.unguardedEntry;
+    }
+    if (typeof reach.reachabilityFactor === 'number' && Number.isFinite(reach.reachabilityFactor)) {
+      return Math.max(0, Math.min(1, Math.round(reach.reachabilityFactor * 100) / 100));
+    }
+    if (reach.reachableFromEntry) {
+      return reach.unguardedPath
+        ? REACHABILITY_FACTORS.unguardedEntry
+        : REACHABILITY_FACTORS.guardedEntry;
+    }
+    if (reach.unreachableStatic) {
+      return REACHABILITY_FACTORS.unreachableStatic;
+    }
+  }
+  if (ver === 'dast-confirmed' || ver === 'test-confirmed') {
+    return REACHABILITY_FACTORS.unguardedEntry;
+  }
+  if (hasAttackGraph && finding && finding.location && finding.location.file && finding.location.sink !== 'supply') {
+    return ver === 'static-only'
+      ? REACHABILITY_FACTORS.unreachableStatic
+      : REACHABILITY_FACTORS.guardedEntry;
+  }
+  return REACHABILITY_FACTORS.graphAbsent;
+}
+
+function resolveVexStatus(finding, reachabilityFactor) {
+  if (finding && finding.status === 'false-positive') return 'not_affected';
+  const reach = finding && finding.reachability;
+  if (reach && typeof reach.vexStatus === 'string' && VEX_PRIORITY[reach.vexStatus]) {
+    return reach.vexStatus;
+  }
+  if (reach && reach.reachableFromEntry) return 'affected';
+  const ver = finding && finding.verification;
+  if (ver === 'dast-confirmed' || ver === 'test-confirmed') return 'affected';
+  const isSupply = Boolean((finding && finding.location && finding.location.sink === 'supply') || (finding && finding.packageName));
+  if (isSupply && reachabilityFactor <= REACHABILITY_FACTORS.unreachableStatic) {
+    return 'not_affected';
+  }
+  return 'under_investigation';
+}
+
+function computeExploitPriority(finding, { datasetIntel = null, hasAttackGraph = false } = {}) {
+  const intel = lookupExploitIntelForFinding(finding, datasetIntel);
+  const reachabilityFactor = resolveEffectiveReachabilityFactor(finding, { hasAttackGraph });
+  const vexStatus = resolveVexStatus(finding, reachabilityFactor);
+
+  const rawCvss = finding && finding.cvss && typeof finding.cvss.score === 'number' && Number.isFinite(finding.cvss.score)
+    ? finding.cvss.score
+    : 0;
+  const cvssNorm = Math.max(0, Math.min(10, rawCvss)) / 10;
+
+  const hasEpssOrKev = Boolean(intel.kev || intel.epss !== null);
+  const basis = hasEpssOrKev ? 'epss-kev-reachability' : 'cvss-reachability-fallback';
+
+  let rawScore = 0;
+  if (basis === 'epss-kev-reachability') {
+    if (intel.kev) {
+      const effEpss = intel.epss !== null ? intel.epss : 0.75;
+      rawScore = (70 + (20 * effEpss) + (10 * cvssNorm)) * reachabilityFactor;
+    } else {
+      rawScore = ((intel.epss * 65) + (cvssNorm * 35)) * reachabilityFactor;
+    }
+  } else {
+    rawScore = (cvssNorm * 100) * reachabilityFactor;
+  }
+
+  const score = Math.max(0, Math.min(100, Math.round(rawScore * 10) / 10));
+
+  return {
+    score,
+    epss: intel.epss,
+    kev: intel.kev,
+    kevDueDate: intel.kevDueDate,
+    reachabilityFactor,
+    capec: intel.capec,
+    osvMatched: intel.osvMatched,
+    vexStatus,
+    basis,
+  };
+}
+
+function mergeExploitPriority(pa, pb) {
+  if (!pa && !pb) return undefined;
+  if (!pa) return { ...pb, capec: Array.isArray(pb.capec) ? [...pb.capec] : [] };
+  if (!pb) return { ...pa, capec: Array.isArray(pa.capec) ? [...pa.capec] : [] };
+
+  const kev = Boolean(pa.kev || pb.kev);
+  const dueDates = [pa.kevDueDate, pb.kevDueDate].filter((d) => typeof d === 'string' && d.trim()).sort();
+  const kevDueDate = dueDates[0] || '';
+  const epssCandidates = [pa.epss, pb.epss].filter((v) => typeof v === 'number' && Number.isFinite(v));
+  const epss = epssCandidates.length > 0 ? Math.max(...epssCandidates) : null;
+  const reachabilityFactor = Math.max(
+    Number.isFinite(pa.reachabilityFactor) ? pa.reachabilityFactor : 0,
+    Number.isFinite(pb.reachabilityFactor) ? pb.reachabilityFactor : 0
+  );
+  const capec = [...new Set([...(pa.capec || []), ...(pb.capec || [])])].sort();
+  const osvMatched = Boolean(pa.osvMatched || pb.osvMatched);
+  const vexStatus = (VEX_PRIORITY[pb.vexStatus] || 0) > (VEX_PRIORITY[pa.vexStatus] || 0)
+    ? pb.vexStatus
+    : (pa.vexStatus || pb.vexStatus || 'under_investigation');
+  const basis = (pa.basis === 'epss-kev-reachability' || pb.basis === 'epss-kev-reachability')
+    ? 'epss-kev-reachability'
+    : 'cvss-reachability-fallback';
+  const score = Math.max(
+    0,
+    Math.min(100, Math.max(Number(pa.score) || 0, Number(pb.score) || 0))
+  );
+
+  return {
+    score,
+    epss,
+    kev,
+    kevDueDate,
+    reachabilityFactor,
+    capec,
+    osvMatched,
+    vexStatus,
+    basis,
+  };
+}
 
 function collectBoundarySets(neckbeardStore) {
   const extFiles = new Set();
@@ -132,8 +409,15 @@ function importEdgelordBreaches(edgelordStore) {
 function pickBetterReachability(ra, rb) {
   if (!ra) return rb || undefined;
   if (!rb) return ra;
-  const score = (r) => (r.reachableFromEntry ? 2 : 0) + (r.unguardedPath ? 1 : 0);
-  return score(rb) > score(ra) ? rb : ra;
+  const factor = (r) => (typeof r.reachabilityFactor === 'number' && Number.isFinite(r.reachabilityFactor))
+    ? r.reachabilityFactor
+    : (r.reachableFromEntry ? (r.unguardedPath ? 1.0 : 0.75) : 0.25);
+  const score = (r) => (factor(r) * 10) + (r.reachableFromEntry ? 2 : 0) + (r.unguardedPath ? 1 : 0);
+  const winner = score(rb) > score(ra) ? rb : ra;
+  const mergedFiles = (Array.isArray(ra.importedByFiles) || Array.isArray(rb.importedByFiles))
+    ? [...new Set([...(ra.importedByFiles || []), ...(rb.importedByFiles || [])])].sort().slice(0, 12)
+    : null;
+  return mergedFiles ? { ...winner, importedByFiles: mergedFiles } : winner;
 }
 
 function mergeTwoFindings(a, b) {
@@ -142,14 +426,19 @@ function mergeTwoFindings(a, b) {
   const score = Math.max(a.cvss.score || 0, b.cvss.score || 0);
   const cwe = [...new Set([...(a.cwe || []), ...(b.cwe || [])])];
   const owasp = [...new Set([...(a.owasp || []), ...(b.owasp || [])])];
+  const advisories = normalizeAdvisoryIds([...(a.advisories || []), ...(b.advisories || [])]);
+  const packageName = a.packageName || b.packageName || '';
   const tools = [...new Set([...(a.tools || []), ...(b.tools || [])])].sort();
   const prismMax = Math.max(Number(a.prismRiskScore) || 0, Number(b.prismRiskScore) || 0);
   const bestReach = pickBetterReachability(a.reachability, b.reachability);
+  const mergedPriority = mergeExploitPriority(a.exploitPriority, b.exploitPriority);
 
   const merged = {
     ...a,
     cwe,
     owasp,
+    advisories,
+    packageName,
     severity: sev,
     verification: ver,
     cvss: {
@@ -184,7 +473,16 @@ function mergeTwoFindings(a, b) {
     merged.prismRiskScore = Math.round(prismMax * 100) / 100;
   }
   if (bestReach) {
-    merged.reachability = bestReach;
+    if (bestReach.unreachableStatic && (ver === 'dast-confirmed' || ver === 'test-confirmed')) {
+      const upgraded = { ...bestReach, reachableFromEntry: true, reachabilityFactor: REACHABILITY_FACTORS.unguardedEntry };
+      delete upgraded.unreachableStatic;
+      merged.reachability = upgraded;
+    } else {
+      merged.reachability = bestReach;
+    }
+  }
+  if (mergedPriority) {
+    merged.exploitPriority = mergedPriority;
   }
   if (a.waiverExpired || b.waiverExpired) {
     merged.waiverExpired = true;
@@ -212,12 +510,15 @@ function correlateFindings(rawFindings = [], context = {}) {
     edgelord = null,
     vibesRiskByFile = new Map(),
     attackSurface = null,
+    datasetIntel = null,
+    packageReachability = null,
     nowMs = Date.now(),
   } = context;
 
   const reachableByFile = (attackSurface && attackSurface.reachableByFile && typeof attackSurface.reachableByFile === 'object')
     ? attackSurface.reachableByFile
     : null;
+  const hasAttackGraph = Boolean(reachableByFile);
 
   const { extFiles, bridges, fileBoundaries } = collectBoundarySets(neckbeard);
   const edgelordFindings = importEdgelordBreaches(edgelord);
@@ -228,6 +529,8 @@ function correlateFindings(rawFindings = [], context = {}) {
 
   for (const item of combined) {
     const f = buildCanonicalFinding(item);
+    const originalRoute = f.location.route;
+    const isSupplyFinding = f.location.sink === 'supply' || Boolean(f.packageName);
 
     // Map DAST route hits back to source files via .neckbeard.json ingress map
     if (!f.location.file && f.location.route) {
@@ -254,15 +557,44 @@ function correlateFindings(rawFindings = [], context = {}) {
       f.prismRiskScore = Math.round(prismScore * 100) / 100;
     }
 
-    // Enrich with code-flow / attack-surface reachability (entry -> call chain -> sink)
-    if (reachableByFile && f.location.file) {
+    // Enrich with package-level SBOM reachability (for SCA/supply findings) or file-level attack-surface reachability
+    let resolvedViaPackage = false;
+    if (isSupplyFinding && packageReachability) {
+      const pkgReach = f.packageName
+        ? resolvePackageReachability(packageReachability, f.packageName)
+        : null;
+      if (pkgReach) {
+        resolvedViaPackage = true;
+        const importedFiles = Array.isArray(pkgReach.importedByFiles) ? pkgReach.importedByFiles.slice(0, 12) : [];
+        const pkgFactor = computeReachabilityFactor(pkgReach, { hasAttackGraph: true });
+        f.reachability = {
+          reachableFromEntry: Boolean(pkgReach.reachableFromEntry),
+          unguardedPath: Boolean(pkgReach.unguardedPath),
+          reachabilityFactor: pkgFactor,
+          vexStatus: pkgReach.vexStatus || (pkgReach.reachableFromEntry ? 'affected' : 'not_affected'),
+          importedByFiles: importedFiles,
+          entryMethod: pkgReach.entryMethod || '',
+          entryRoute: pkgReach.entryRoute || '',
+          pathId: pkgReach.pathId || '',
+          ...(!pkgReach.reachableFromEntry && importedFiles.length === 0 ? { unreachableStatic: true } : {}),
+        };
+        if (pkgReach.reachableFromEntry) {
+          if (!f.location.route && pkgReach.entryRoute) f.location.route = pkgReach.entryRoute;
+          if (!f.location.method && pkgReach.entryMethod) f.location.method = pkgReach.entryMethod;
+        }
+      }
+    }
+
+    if (!resolvedViaPackage && reachableByFile && f.location.file) {
       const reach = Object.prototype.hasOwnProperty.call(reachableByFile, f.location.file)
         ? reachableByFile[f.location.file]
         : null;
       if (reach) {
+        const reachabilityFactor = computeReachabilityFactor(reach, { hasAttackGraph: true });
         f.reachability = {
           reachableFromEntry: true,
           unguardedPath: Boolean(reach.unguardedPath),
+          reachabilityFactor,
           entryMethod: reach.entryMethod || '',
           entryRoute: reach.entryRoute || '',
           pathId: reach.pathId || '',
@@ -275,15 +607,21 @@ function correlateFindings(rawFindings = [], context = {}) {
         f.reachability = {
           reachableFromEntry: false,
           unguardedPath: false,
+          reachabilityFactor: REACHABILITY_FACTORS.unreachableStatic,
           unreachableStatic: true,
         };
       }
     }
 
-    // Recompute canonical fingerprint after route-to-file mapping so SAST + DAST merge cleanly
+    // Recompute canonical fingerprint after route-to-file mapping so SAST + DAST merge cleanly.
+    // For fileless SCA/SBOM findings promoted onto an entryRoute, preserve the original route
+    // in the fingerprint so two distinct vulnerable packages imported by the same route stay distinct.
+    const routeForFingerprint = (isSupplyFinding && !f.location.file && !originalRoute)
+      ? originalRoute
+      : f.location.route;
     f.fingerprint = computeFindingFingerprint({
       file: f.location.file,
-      route: f.location.route,
+      route: routeForFingerprint,
       cwe: f.cwe,
       sink: f.location.sink,
       param: f.location.param,
@@ -301,19 +639,29 @@ function correlateFindings(rawFindings = [], context = {}) {
       });
     }
 
+    f.exploitPriority = computeExploitPriority(f, { datasetIntel, hasAttackGraph });
+
     const prev = byFingerprint.get(f.fingerprint);
     if (!prev) {
       byFingerprint.set(f.fingerprint, f);
     } else {
-      byFingerprint.set(f.fingerprint, mergeTwoFindings(prev, f));
+      const merged = mergeTwoFindings(prev, f);
+      merged.exploitPriority = computeExploitPriority(merged, { datasetIntel, hasAttackGraph });
+      byFingerprint.set(f.fingerprint, merged);
     }
   }
 
-  // Deterministic sort: open before closed, severity DESC, verification DESC, bridge DESC, file ASC, line ASC
+  // Deterministic sort: open before closed, KEV-listed reachable first, EPSS x KEV x Reachability score DESC,
+  // severity DESC, verification DESC, bridge DESC, reachability DESC, PRISM DESC, file ASC, line ASC
   const sorted = [...byFingerprint.values()].sort((a, b) => {
     const aOpen = a.status === 'open' || a.status === 'in-remediation' ? 1 : 0;
     const bOpen = b.status === 'open' || b.status === 'in-remediation' ? 1 : 0;
     if (bOpen !== aOpen) return bOpen - aOpen;
+    const aKevReach = (a.exploitPriority && a.exploitPriority.kev && a.exploitPriority.reachabilityFactor >= REACHABILITY_FACTORS.guardedEntry) ? 1 : 0;
+    const bKevReach = (b.exploitPriority && b.exploitPriority.kev && b.exploitPriority.reachabilityFactor >= REACHABILITY_FACTORS.guardedEntry) ? 1 : 0;
+    if (bKevReach !== aKevReach) return bKevReach - aKevReach;
+    const prioDiff = (Number(b.exploitPriority && b.exploitPriority.score) || 0) - (Number(a.exploitPriority && a.exploitPriority.score) || 0);
+    if (prioDiff !== 0) return prioDiff;
     const sevDiff = (SEVERITY_ORDER[b.severity] || 0) - (SEVERITY_ORDER[a.severity] || 0);
     if (sevDiff !== 0) return sevDiff;
     const verDiff = (VERIFICATION_ORDER[b.verification] || 0) - (VERIFICATION_ORDER[a.verification] || 0);
@@ -328,9 +676,13 @@ function correlateFindings(rawFindings = [], context = {}) {
     if (unreachDiff !== 0) return unreachDiff;
     const prismDiff = (Number(b.prismRiskScore) || 0) - (Number(a.prismRiskScore) || 0);
     if (prismDiff !== 0) return prismDiff;
-    const fileCmp = (a.location.file || a.location.route).localeCompare(b.location.file || b.location.route);
+    const fileCmp = (a.location.file || a.location.route || a.packageName || '').localeCompare(
+      b.location.file || b.location.route || b.packageName || ''
+    );
     if (fileCmp !== 0) return fileCmp;
-    return (a.location.line || 0) - (b.location.line || 0);
+    const lineDiff = (a.location.line || 0) - (b.location.line || 0);
+    if (lineDiff !== 0) return lineDiff;
+    return String(a.fingerprint || '').localeCompare(String(b.fingerprint || ''));
   });
 
   // Assign deterministic sequential TF-001..TF-N IDs (preserving explicit IDs only if unique)
@@ -339,11 +691,20 @@ function correlateFindings(rawFindings = [], context = {}) {
     id: `TF-${String(idx + 1).padStart(3, '0')}`,
   }));
 
-  return {
+  const result = {
     findings: assigned,
     expiredWaivers,
     summary: summarizeCounts(assigned),
   };
+  if (datasetIntel && typeof datasetIntel === 'object') {
+    if (Array.isArray(datasetIntel.missingDatasets)) {
+      result.missingDatasets = [...datasetIntel.missingDatasets];
+    }
+    if (Array.isArray(datasetIntel.notChecked)) {
+      result.notChecked = [...datasetIntel.notChecked];
+    }
+  }
+  return result;
 }
 
 function summarizeCounts(findings = []) {
@@ -497,6 +858,8 @@ module.exports = {
   collectBoundarySets,
   mapRouteToSourceFile,
   importEdgelordBreaches,
+  computeExploitPriority,
+  mergeTwoFindings,
   correlateFindings,
   summarizeCounts,
   reverifyFindings,
