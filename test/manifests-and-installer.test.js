@@ -111,3 +111,61 @@ test('install-all.js --dry-run exits 0 with zero disk writes and registers clean
     assert.equal(dropInCheck.ok, true, `Crew crew-ensemble.js rejected drop-in registry JSON: ${dropInCheck.reason}`);
   }
 });
+
+test('all versioned manifests, README badge, default toolVersion constants, skill frontmatter, and bin modes stay in lockstep', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  const ver = pkg.version;
+  assert.match(ver, /^\d+\.\d+\.\d+$/);
+
+  const versionChecks = [
+    ['plugin.json', (d) => d.version],
+    ['crew-persona.json', (d) => d.version],
+    ['gemini-extension.json', (d) => d.version],
+    ['.claude-plugin/plugin.json', (d) => d.version],
+    ['.codex-plugin/plugin.json', (d) => d.version],
+    ['.cursor-plugin/plugin.json', (d) => d.version],
+    ['.cursor-plugin/marketplace.json', (d) => d.metadata && d.metadata.version],
+    ['.github/plugin/plugin.json', (d) => d.version],
+  ];
+  for (const [rel, getter] of versionChecks) {
+    const doc = JSON.parse(fs.readFileSync(path.join(ROOT, rel), 'utf8'));
+    assert.equal(getter(doc), ver, `${rel} version drift (expected ${ver})`);
+  }
+
+  const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+  assert.ok(readme.includes(`version-v${ver}%20%C2%B7%20MIT`), `README.md badge must match v${ver}`);
+  assert.ok(readme.includes(`alt="v${ver} MIT"`), `README.md badge alt must match v${ver}`);
+
+  const emitIdx = fs.readFileSync(path.join(ROOT, 'engine', 'emit', 'index.js'), 'utf8');
+  const emitSarif = fs.readFileSync(path.join(ROOT, 'engine', 'emit', 'sarif.js'), 'utf8');
+  const installAll = fs.readFileSync(path.join(ROOT, 'scripts', 'install-all.js'), 'utf8');
+  assert.ok(emitIdx.includes(`toolVersion = '${ver}'`), `engine/emit/index.js toolVersion must match ${ver}`);
+  assert.ok(emitSarif.includes(`toolVersion = '${ver}'`), `engine/emit/sarif.js toolVersion must match ${ver}`);
+  assert.ok(installAll.includes(`'${ver}'`), `scripts/install-all.js fallback version must match ${ver}`);
+
+  // Verify every declared skill has matching frontmatter name, bounded single-line description, and openai.yaml
+  const crewManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'crew-persona.json'), 'utf8'));
+  for (const skill of crewManifest.skills) {
+    const skillPath = path.join(ROOT, 'skills', skill, 'SKILL.md');
+    assert.ok(fs.existsSync(skillPath), `missing skill file ${skillPath}`);
+    const body = fs.readFileSync(skillPath, 'utf8');
+    const fmMatch = body.match(/^---\n([\s\S]*?)\n---\n/);
+    assert.ok(fmMatch, `${skill}/SKILL.md missing YAML frontmatter`);
+    const nameMatch = fmMatch[1].match(/^name:\s*(.+)$/m);
+    const descMatch = fmMatch[1].match(/^description:\s*(.+)$/m);
+    assert.equal(nameMatch && nameMatch[1].trim().replace(/^["']|["']$/g, ''), skill, `${skill} frontmatter name mismatch`);
+    assert.ok(descMatch && descMatch[1].trim().length > 10 && descMatch[1].trim().length <= 1024, `${skill} description invalid`);
+    const openaiYaml = path.join(ROOT, 'skills', skill, 'agents', 'openai.yaml');
+    assert.ok(fs.existsSync(openaiYaml), `missing ${skill}/agents/openai.yaml`);
+  }
+
+  // Verify package.json bin targets have Node shebang and executable mode on POSIX
+  for (const rel of Object.values(pkg.bin || {})) {
+    const abs = path.join(ROOT, rel);
+    const head = fs.readFileSync(abs, 'utf8').split('\n')[0];
+    assert.equal(head, '#!/usr/bin/env node', `${rel} must start with #!/usr/bin/env node`);
+    if (process.platform !== 'win32') {
+      assert.ok((fs.statSync(abs).mode & 0o111) !== 0, `${rel} must be executable (0o755)`);
+    }
+  }
+});
