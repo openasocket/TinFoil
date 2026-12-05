@@ -18,8 +18,8 @@ tinfoil graph --repo . --out security-audit
 ```
 
 `engine/attack-graph.js` automatically fuses every available workspace data source and fills all gaps when some or none are installed:
-1. **`rustygraphify-out/graph.json`** (when present): Ingests 20-language tree-sitter symbols and cross-file `calls`/`imports`/`contains` edges, stripping absolute paths via `normalizeRepoRelPath()` (`RT-GATE-01`).
-2. **`.neckbeard.json`** (when present): Overlays external ingress, internal sinks, `[ext]->[int]` bridges, and architecture flows.
+1. **`rustygraphify-out/graph.json`** (when present): Ingests 20-language tree-sitter symbols and cross-file `calls`/`imports`/`contains`/`inherits`/`references`/`uses` edges, stripping absolute paths via `normalizeRepoRelPath()` (`RT-GATE-01`).
+2. **`.neckbeard.json`** (when present): Feeds `boundaries.external`, `boundaries.internal`, and `[ext]->[int]` bridges into `attack-graph.js` (while `architecture.flows` is used only as a fallback DFD in `threat-model.md`).
 3. **`.ai-audit/annotations.jsonl` & `.edgelord.json`** (when present): Boosts risk scores for VIBES PRISM `risk_score >= 0.60` files and open red-team breaches.
 4. **Zero-Dep Multi-Language Fallback:** When `rustygraphify-out/graph.json` or `.neckbeard.json` is missing (or incomplete), scans JS/TS, Python, Go, Rust, Java/Kotlin, Ruby, PHP, and C# files safely (`O_NOFOLLOW`, bounded) to extract routes/IPC/CLI entries, imports, function calls, auth/validation guards, and dangerous sinks (`sql`, `proc`, `fs`, `http-out`, `serde`, `dom`, `crypto`, `ai`, `env`).
 

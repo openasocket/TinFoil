@@ -13,7 +13,7 @@ TinFoil enforces a two-tier execution lock in deterministic engine code (`engine
 With no remote DAST configuration present, TinFoil permits active DAST **only** against:
 - Loopback hosts: `127.0.0.1`, `localhost`, `[::1]`
 - Preferably bound to an isolated git worktree's ephemeral runtime allocations (`CREW_PORT_BASE`, `CREW_DB_PATH`, `CREW_TMP_DIR` — matching `INV-LLM-06`) or an isolated local container stack so fuzzing never mutates a shared developer database.
-- HTTP redirects (`301`/`302`/`307`/`308`) leaving the allowed origin are **refused** by the runner/proxy wrapper.
+- Out-of-scope HTTP redirects (`301`/`302`/`307`/`308`) are blocked across three enforcement layers: `validateRedirectTarget()` in `engine/dast-gate.js`, scanner no-redirect flags in `engine/runner.js` (`nuclei` `-max-redirects 0`, `nikto` `-nofollowredirects`, `sqlmap` `--ignore-redirects`, and `dalfox` omitting `--follow-redirects`), and `hooks/guard.js` blocking `-L`/`--location` on unattested loopback probes.
 
 ---
 
@@ -46,15 +46,15 @@ The user must manually create or edit `.security-audit/dast-scope.local.json` (g
 ```
 
 #### Hard Validation Rules on `dast-scope.local.json`
-1. **No symlinks:** `lstatSync` must confirm regular file inside canonical repo root (or `$CREW_CONFIG_DIR/dast-scopes/<repo-hash>.json`).
+1. **No symlinks & scope path resolution:** `lstatSync` must confirm a regular file inside the canonical repo root (default `.security-audit/dast-scope.local.json`); `$CREW_CONFIG_DIR/dast-scopes/...` is used only when passed explicitly via `--scope`.
 2. **Exact origin allow-list:** Every entry in `allowedOrigins` must parse as an explicit `https://` (or `http://` for local/private lab explicitly opted in) origin with no wildcards (`*`), no userinfo (`user:pass@`), no query/fragment, and no path traversal.
 3. **Anti-SSRF & cloud metadata block:** Always reject `169.254.169.254`, `169.254.170.2`, `fd00:ec2::254`, `metadata.google.internal`, `0.0.0.0`, and multicast/broadcast ranges. Reject RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) unless `"allowPrivateNetwork": true` is explicitly set in the local config.
-4. **DNS rebinding guard:** Resolve target hostnames once before launch, validate every resolved IP against the blocklist, and fail closed if resolution changes mid-check or resolves to a blocked range.
+4. **DNS rebinding guard:** Resolve target hostnames twice sequentially before launch (`verifyDnsRebindingGuard()`), validate every resolved IP against the blocklist, and fail closed if the resolved IP sets differ or resolve to loopback/blocked ranges.
 5. **Mode enum:** Must be one of:
    - `"passive"` — Safe read-only inspection (headers, TLS, cookies, CSP, CORS, passive spidering; `GET`/`HEAD`/`OPTIONS` only).
    - `"active-safe"` — Non-destructive vulnerability verification probes (auth/IDOR checks, safe reflection checks, rate-limited).
    - `"active-full"` — Full fuzzing & exploitation verification (e.g., ZAP active scan, Nuclei active templates, Schemathesis fuzzing, sqlmap verification).
-6. **Mandatory rate & time caps:** `maxRps` must be an integer `1..50` (default `5`), `maxDurationMinutes` `1..120`, and `expiresAtUtc` must be a valid future UTC timestamp **at most 7 days** from approval time.
+6. **Mandatory rate, time & clock-skew caps:** `maxRps` must be an integer `1..50` (default `5`), `maxDurationMinutes` an integer `1..120` (default `30`), `expiresAtUtc` a valid future UTC timestamp **at most 7 days** from approval time, and attestation verification enforces a 5-minute maximum forward clock skew (`MAX_CLOCK_SKEW_MS = 5 min`) on `approvedAtUtc`.
 
 ---
 
@@ -107,10 +107,9 @@ Upon explicit human approval, `engine/dast-gate.js` atomically writes two paired
      "attestationSha256": "<64-hex-over-canonical-body-without-this-field>"
    }
    ```
-   *(If `vibecheck` / DSSE signing is available locally, TinFoil optionally records a detached DSSE signature reference without mutating `.ai-audit/**` directly.)*
 
 2. **`security-audit/dast-authorization-attestation.md`**
-   - Human-readable Rules of Engagement (RoE) receipt summarizing every field above, linked from `security-report.html` / `security-report.pdf` and referenced in `findings.sarif` under `runs[].invocations[].properties.dastAuthorizationAttestation`.
+   - Human-readable Rules of Engagement (RoE) receipt summarizing every field above, with attestation metadata (`approvedBy`, `ticketRef`, `mode`, `attestationSha256`) summarized inline in `security-report.html` / `security-report.pdf` and embedded in `findings.sarif` under `runs[].invocations[].properties.dastAuthorizationAttestation`.
 
 *(Note: Because `dast-authorization-attestation.json` contains target origins, keep it in the run's deliverable folder—which teams may keep local, attach to an audit ticket, or store in a private audit bucket—and **never** copy its target URLs into the root `.tinfoil.json` Crew index store.)*
 
@@ -118,13 +117,13 @@ Upon explicit human approval, `engine/dast-gate.js` atomically writes two paired
 
 ## 4. Runtime Enforcement Checklist (`engine/dast-gate.js`)
 
-Every DAST scanner invocation (`runner.js`) calls `assertDastAuthorized(targetUrl, scopePath, attestationPath)` before spawning any process:
+Every DAST scanner invocation (`engine/runner.js`) calls `assertDastAuthorized(targetUrl, { repoRoot, scopePath, attestationPath, ... })` before spawning any process:
 
 1. Parse `targetUrl`; if loopback (`127.0.0.1`, `localhost`, `::1`), allow under isolated worktree/local defaults.
 2. Otherwise:
    - Verify `dast-scope.local.json` exists, is not a symlink, and passes schema + anti-SSRF checks.
    - Verify `targetUrl.origin` is an exact member of `allowedOrigins` and `targetUrl.pathname` does not match `excludedPaths`.
-   - Verify `dast-authorization-attestation.json` exists, is not a symlink, its `scopeConfigSha256` matches the current `dast-scope.local.json`, its `attestationSha256` validates cleanly, `allowedOrigins`/`mode` match, and `Date.now() < Date.parse(expiresAtUtc)`.
-   - Verify DNS resolution of the target host does not land in a blocked IP range.
-3. Pass explicit rate limit (`maxRps`), excluded-path patterns, and no-out-of-scope-redirect flags via **argument arrays** (`execFileSync`/`spawn`, `shell: false`) to the underlying scanner binary.
+   - Verify `dast-authorization-attestation.json` exists, is not a symlink, its `scopeConfigSha256` matches the current `dast-scope.local.json`, its `attestationSha256` validates cleanly, `allowedOrigins`/`mode` match, `approvedAtUtc` passes the 5-minute clock-skew check, and `Date.now() < Date.parse(expiresAtUtc)`.
+   - Verify DNS resolution of the target host twice sequentially (`verifyDnsRebindingGuard()`) and ensure resolved IP sets match and do not land in loopback/blocked ranges.
+3. Pass explicit rate limits (`maxRps`), scanner-level no-redirect flags (`nuclei`, `nikto`, `sqlmap`, `dalfox`), and scanner-level `excludedPaths` flags (`wapiti` `-x`, `schemathesis` `--exclude-path` — while `engine/dast-gate.js` checks `excludedPaths` pre-flight on all target/redirect URLs) via **argument arrays** (`spawnSync(..., { shell: false })`) to the underlying scanner binary.
 4. Any failure aborts immediately with a non-zero exit code and logs zero network packets sent.

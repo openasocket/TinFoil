@@ -1,7 +1,7 @@
 ---
 name: tinfoil-ingest
 description: "Ingest SARIF 2.1.0 and ZAP/Burp/Nuclei/Schemathesis/ffuf/Dalfox/sqlmap/SBOM/JUnit reports safely."
-argument-hint: "--in <report-path> [--format sarif|zap|burp|nuclei|schemathesis|ffuf|dalfox|sqlmap|sbom|test-receipt]"
+argument-hint: "--in <report-path> [--format sarif|zap|burp|nuclei|schemathesis|ffuf|dalfox|sqlmap|nikto|wapiti|sbom|trufflehog|bandit|test-receipt]"
 disable-model-invocation: true
 ---
 

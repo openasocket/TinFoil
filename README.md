@@ -19,17 +19,17 @@
 <p align="center">
   <img src="https://img.shields.io/badge/gates-Scoped%20%26%20Attested%20%C2%B7%20Verified%20Not%20Noisy%20%C2%B7%20Auditable%20Artifacts-111714?style=flat-square&labelColor=0b0e0c&color=22d3ee" alt="TinFoil 3 Gates">
   <img src="https://img.shields.io/badge/squad-DomainCraft%20%C2%B7%20Crew%20Universe-111714?style=flat-square&labelColor=0b0e0c&color=22c55e" alt="DomainCraft Crew Universe">
-  <img src="https://img.shields.io/badge/fence-Read--Only%20Source%20%26%20Fail--Closed%20DAST%20Lock-111714?style=flat-square&labelColor=0b0e0c&color=ef4444" alt="Read-Only Source and DAST Lock">
-  <img src="https://img.shields.io/badge/store-.tinfoil.json%20%2B%203--Tier%20Memory-111714?style=flat-square&labelColor=0b0e0c&color=38bdf8" alt=".tinfoil.json + 3-Tier Memory">
+  <img src="https://img.shields.io/badge/fence-Read--Only%20Source%20%26%20Fail--Closed%20DAST%20Lock-111714?style=flat-square&labelColor=0b0e0c&color=ef4444" alt="Read-Only Source and Fail-Closed DAST Lock">
+  <img src="https://img.shields.io/badge/store-.tinfoil.json%20%C2%B7%20Two--Tier%20%2B%20Enclave%20Memory-111714?style=flat-square&labelColor=0b0e0c&color=38bdf8" alt=".tinfoil.json Two-Tier + Enclave Memory">
   <img src="https://img.shields.io/badge/harnesses-9%20AI%20Coding%20Agents-111714?style=flat-square&labelColor=0b0e0c&color=f59e0b" alt="9 AI Coding Agent Harnesses">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/version-v0.1.0%20%C2%B7%20AGPL--3.0-111714?style=flat-square&labelColor=0b0e0c&color=22c55e" alt="v0.1.0 AGPL-3.0-only"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/version-v0.1.1%20%C2%B7%20AGPL--3.0-111714?style=flat-square&labelColor=0b0e0c&color=22c55e" alt="v0.1.1 AGPL-3.0-only"></a>
 </p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dual-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/hero-dual.png">
-    <img src="assets/hero-dual-dark.png" width="880" alt="TinFoil Switchable Personas: Paranoid Pete and Paranoid Petra">
+    <img src="assets/hero-dual.png" width="880" alt="TinFoil Switchable Personas: Paranoid Pete and Paranoid Petra">
   </picture>
 </p>
 
@@ -45,25 +45,25 @@
 
 > [!IMPORTANT]
 > **Strictly Read-Only on Source Code · Fail-Closed Remote DAST Gate.**
-> **TinFoil** never edits application source code, `.ai-audit/**`, `.crew.json`, or sibling Crew stores (`hooks/guard.js` enforces this at `PreToolUse`). Active DAST defaults strictly to loopback (`127.0.0.1` / `localhost` / `::1`); any remote target is hard-blocked unless both a git-ignored `.security-audit/dast-scope.local.json` **and** a cryptographically verified, unexpired `dast-authorization-attestation.json` created after explicit interactive human confirmation exist (`engine/dast-gate.js`).
+> **TinFoil** never edits application source code, `.ai-audit/**`, `.crew.json`, or sibling Crew stores (`hooks/guard.js` enforces this at `PreToolUse` across 26 write tools and 10 shell tools, and fails closed on malformed stdin). Active DAST defaults strictly to loopback (`127.0.0.1` / `localhost` / `::1`); any remote target is hard-blocked unless both a human-authored, git-ignored `.security-audit/dast-scope.local.json` **and** a cryptographically verified, unexpired `dast-authorization-attestation.json` created after explicit interactive human confirmation exist (`engine/dast-gate.js`). Under `RT-02`, `hooks/guard.js` also blocks model/tool writes to `dast-scope.local.json` and `dast-authorization-attestation.{json,md}` and blocks shell invocations of `dast-attest` / `attest` / `--human-confirmed` / `createAttestation`.
 
 ---
 
 ## Who Is Paranoid Pete (`Pete ↔ Petra`)?
 
-**TinFoil** puts **Paranoid Pete** (**Pete** ↔ **Petra**) inside your AI coding agent across all 9 major harnesses as the Crew Universe's formal **AppSec, SAST/DAST Verification & Assurance Artifact** specialist.
+**TinFoil** puts **Paranoid Pete** (**Pete** ↔ **Petra**) inside your AI coding agent across all 9 major harnesses as the Crew Universe's formal **AppSec, SAST/DAST Verification & Assurance Artifact** specialist. Zero runtime dependencies (`Node.js >= 18`).
 
 Crew intentionally separates **engineering-only security auditing** from **formal AppSec & assurance artifact generation** so teams can choose the exact perspective they need without compromising either:
 
 | Perspective | Persona | Best For | Primary Output |
-|---|---|---|---|
+| :--- | :--- | :--- | :--- |
 | **Engineering-Only** | **NeckBeard** (`Ashy Larry` / `Ashy Lari`) | Fast, zero-dep code review, `/neckbeard-audit [security] [lite\|complete]`, minimal root fixes, `/neckbeard-rerun` receipts | Plain-English `Must fix / Should fix`, minimal patches, hostile unit tests, `.neckbeard.json` |
-| **Formal Security / AppSec** | **TinFoil** (`Paranoid Pete` / `Paranoid Petra`) | SAST/SCA/DAST tool execution, universal webapp scanner ingestion, dynamic exploit verification, formal compliance/CI artifacts | `SARIF 2.1.0`, `CWE/CVSS` JSON/CSV, STRIDE threat models, HTML/PDF reports, DAST Authorization Attestations, `.tinfoil.json` |
+| **Formal Security / AppSec** | **TinFoil** (`Paranoid Pete` / `Paranoid Petra`) | SAST/SCA/DAST tool execution, universal webapp scanner ingestion, dynamic exploit verification, formal compliance/CI artifacts | `SARIF 2.1.0`, `CWE/CVSS` JSON/CSV, STRIDE threat models, attack-surface graphs, HTML/PDF reports, DAST Authorization Attestations, `.tinfoil.json` |
 
 When both are installed, they cooperate cleanly over Crew's **Single-Owner Write / Multi-Peer Read-Only** mesh with zero duplicated discovery and zero write races:
 - **Visual Theme Posture:** `dark-only` obsidian terminal reports (`#0b0e0c` / `#111714`) with adaptive Crew Universe monochrome comic-ink portraits for both **Pete** and **Petra**.
-- **Single-Owner Store:** `.tinfoil.json` (Tier 1, strictly censored under `RT-GATE-01`, Git-shareable by default) paired with git-ignored `.security-audit/raw/` (`0o600` Tier 2 raw traces & local scope allow-lists).
-- **Canonical Wire Envelopes:** `[TINFOIL-AUDIT id=<wire-id> posture=<pass|warn|fail> critical=<N> high=<N> dast_confirmed=<N> static_only=<N>]`, `[CREW-PUSHBACK]`, and `[CREW-SYNC]` (plus `<4096B` LF-only `InboxItem` escalations to `.rainmaker-inbox.jsonl`).
+- **Two-Tier Store + Enclave Memory:** `.tinfoil.json` (Tier 1, strictly censored under `RT-GATE-01`, Git-shareable by default), git-ignored `.security-audit/raw/` & `.security-audit/dast-scope.local.json` (`0o600` Tier 2 raw traces & local scope allow-lists), and `$CREW_CONFIG_DIR/memory/agents/tinfoil/memory.json` (`0o600`, `RT-GATE-01` censored enclave memory).
+- **Canonical Wire Envelopes:** `[TINFOIL-AUDIT id=<wire-id> posture=<pass|warn|fail> critical=<N> high=<N> dast_confirmed=<N> static_only=<N>]` (optional `medium=<N> low=<N>`), `[CREW-PUSHBACK]`, and `[CREW-SYNC]` (plus `<4096B` LF-only `InboxItem` escalations to `.rainmaker-inbox.jsonl`).
 
 The full core ruleset lives in [`AGENTS.md`](AGENTS.md) (`<= 110` lines) and is mirrored byte-for-byte in [`skills/tinfoil/SKILL.md`](skills/tinfoil/SKILL.md).
 
@@ -73,11 +73,11 @@ The full core ruleset lives in [`AGENTS.md`](AGENTS.md) (`<= 110` lines) and is 
 
 ### 4 Pre-Audit Framing Questions
 
-Before running any scanner or emitting an audit report, **Paranoid Pete / Petra** reads `.neckbeard.json` (`boundaries`, `[ext]->[int]` bridges, `architecture.flows`, `load`), `.ai-audit/annotations.jsonl` (VIBES PRISM risk scores), and `.edgelord.json` (open breaches), then establishes:
+Before running any scanner or emitting an audit report, **Paranoid Pete / Petra** performs bounded, read-only ingestion of `.neckbeard.json` (`boundaries`, `[ext]->[int]` bridges, `architecture.flows`, `load`), `.ai-audit/annotations.jsonl` (VIBES PRISM hotspots `>= 0.60`), `.edgelord.json` (open breaches), `.redline.json`, `.rainmaker.json`, and optional `rustygraphify-out/graph.json`, then establishes:
 
 1. **What Is the Authorized Target Scope?** Are we running static/SCA checks only, loopback DAST (`127.0.0.1` / `localhost` / `::1`) against an isolated ephemeral worktree (`CREW_PORT_BASE`, `CREW_DB_PATH`, `CREW_TMP_DIR`), or an explicitly attested remote origin (`dast-scope.local.json` + SHA-256 `dast-authorization-attestation.json`)?
-2. **Which Scanners Are Actually Installed?** Auto-detect binaries on `PATH` (`node engine/cli.js tools`) without ever silently installing tools; disclose every missing scanner explicitly under `Not checked:`.
-3. **Where Do External Entry Points Cross Privileged Sinks?** Prioritize `.neckbeard.json` `[ext]->[int]` bridge files and VIBES PRISM hotspots (`risk_score >= 0.60`) so high-impact exploit paths get dynamically verified first.
+2. **Which Scanners Are Actually Installed?** Auto-detect binaries on `PATH` (`tinfoil tools` / `node engine/cli.js tools`) across the 20-scanner catalog without ever silently installing tools; disclose every missing scanner explicitly under `Not checked:`.
+3. **Where Do External Entry Points Cross Privileged Sinks?** Prioritize `.neckbeard.json` `[ext]->[int]` bridge files, multi-source attack-surface reachability chains, and VIBES PRISM hotspots (`risk_score >= 0.60`) so high-impact exploit paths get dynamically verified first.
 4. **What Evidence Proves This Finding Is Real?** Correlate across tools by SHA-256 fingerprint and clearly separate `dast-confirmed`, `test-confirmed`, and `sast-confirmed` findings from unverified `static-only` hits.
 
 ### Universal Scanner Ingestion & Closed-Loop Pipeline
@@ -86,9 +86,21 @@ Before running any scanner or emitting an audit report, **Paranoid Pete / Petra*
   <img src="assets/pipeline.png" width="880" alt="TinFoil Pipeline: NeckBeard (.neckbeard.json) to TinFoil (SAST/DAST/SARIF) to Remediation Handoff (.tinfoil.json) to /neckbeard-rerun and /tinfoil-reverify">
 </p>
 
-1. **Layer 1 — Hardened SARIF 2.1.0 Core (`engine/ingest/sarif.js`):** Ingests Semgrep, CodeQL, Trivy, Grype, OSV-Scanner, Gitleaks, Bandit, gosec, Checkov, Hadolint, KICS, Nuclei SARIF, and OWASP ZAP SARIF.
-2. **Layer 2 — 10 Thin Non-SARIF Adapters (`engine/ingest/adapters/`):** OWASP ZAP JSON/XML, Burp Suite XML (base64 traces isolated to `.security-audit/raw/`), Nuclei JSONL, Schemathesis JSON/JUnit, `ffuf` JSON, Dalfox JSON, `sqlmap` JSON/logs, Nikto & Wapiti JSON, CycloneDX & SPDX SBOMs, and Playwright/pytest/Jest/Vitest/Go JUnit/JSON test receipts.
-3. **Adversarial Input Hardening:** Rejects XML `<!DOCTYPE`/`<!ENTITY` (XXE), `> 32 MB` scanner dumps, and `> 32`-level JSON nesting; strips ASCII control chars and Unicode bidi overrides; redacts `Authorization`, `Cookie`, JWTs, and API keys before emitting deliverables.
+1. **Layer 1 — Hardened SARIF 2.1.0 Core (`engine/ingest/sarif.js`):** Ingests Semgrep, CodeQL, Trivy, Grype, OSV-Scanner, Gitleaks, Bandit SARIF, gosec, Checkov, Hadolint, KICS, Nuclei SARIF, and OWASP ZAP SARIF.
+2. **Layer 2 — 12 Thin Non-SARIF Adapters (`engine/ingest/adapters/`):**
+   - **OWASP ZAP** JSON / XML (`zap.js`)
+   - **Burp Suite** XML (`burp.js` — base64 `<request>` traces isolated to `.security-audit/raw/` when `rawDir` is supplied)
+   - **Nuclei** JSONL / JSON array (`nuclei.js`)
+   - **Schemathesis** JSON / NDJSON / JUnit XML (`schemathesis.js`)
+   - **`ffuf`** JSON (`ffuf.js`)
+   - **Dalfox** JSON / JSONL / plain `[POC]` text (`dalfox.js`)
+   - **`sqlmap`** JSON / CSV / text logs (`sqlmap.js`)
+   - **Nikto & Wapiti** JSON / XML (`nikto-wapiti.js`)
+   - **SBOM & SCA** CycloneDX JSON / SPDX JSON / Trivy JSON / Grype JSON (`sbom.js`)
+   - **TruffleHog v3** JSONL / JSON array (`trufflehog.js`)
+   - **Bandit** native JSON (`bandit.js`)
+   - **Test Receipts** JUnit XML / Jest JSON / Vitest JSON / pytest JSON / generic JSON (`test-receipt.js`)
+3. **Adversarial Input Hardening (`engine/ingest/common.js`):** Rejects XML `<!DOCTYPE`/`<!ENTITY` (XXE), `> 32 MB` scanner dumps, and `> 32`-level JSON nesting; uses a linear-time XML scanner immune to ReDoS; strips ASCII control chars and Unicode bidi overrides; redacts `Authorization`, `Cookie`, JWTs, and API keys before emitting deliverables.
 
 ### The 3 Non-Negotiable Gates
 
@@ -98,37 +110,63 @@ Before running any scanner or emitting an audit report, **Paranoid Pete / Petra*
 
 | Gate | Requirement | Fail-Closed Enforcement |
 | :--- | :--- | :--- |
-| **`Scoped & Attested`** | Loopback-only active DAST by default; remote origins require git-ignored `.security-audit/dast-scope.local.json` + interactive human approval writing a SHA-256-verified, `<= 7d` `dast-authorization-attestation.json` / `.md`. | Blocks SSRF/metadata IPs (`169.254.169.254`, `metadata.google.internal`, RFC1918), wildcards, DNS rebinding, symlinks, and tampered hashes (`exit 2`). |
-| **`Verified, Not Noisy`** | Never dumps raw scanner logs into reports; normalizes into the Canonical Finding Schema, enriches from `.neckbeard.json` / `.ai-audit/` / `.edgelord.json`, deduplicates by SHA-256 fingerprint, and separates confirmed vs. `static-only`. | Reopens expired waivers automatically; rejects XXE, `> 32 MB` dumps, and raw secret leaks. |
-| **`Auditable Artifacts`** | Deterministically emits git-stamped (`auditCommit`, `auditTree`, `auditDirty`) `findings.sarif`, `findings.json`, `findings.csv` (formula-injection hardened), `threat-model.md`, `security-report.html`/`.pdf`, `remediation-handoff.md`, and `.tinfoil.json`. | Always emits explicit `Not checked:` tool/coverage gaps; hands fixes cleanly to NeckBeard `/neckbeard-rerun` → `/tinfoil-reverify`. |
+| **`Scoped & Attested`** | Loopback-only active DAST by default; remote origins require human-authored, git-ignored `.security-audit/dast-scope.local.json` + explicit interactive human confirmation writing a SHA-256-verified, `<= 7d` `dast-authorization-attestation.{json,md}`. | Unconditionally blocks cloud metadata (`169.254.169.254`, `fd00:ec2::254`, `metadata.google.internal`), link-local, unspecified, multicast, and IPv6-embedded IPv4 addresses, wildcards, userinfo, DNS rebinding, symlinks, and tampered hashes (`exit 2`). Blocks RFC1918/private/CGNAT/ULA IPs by default unless `allowPrivateNetwork: true` is explicitly set in `dast-scope.local.json`. Under `RT-02`, `hooks/guard.js` hard-blocks model/tool writes to `dast-scope.local.json` & `dast-authorization-attestation.{json,md}` and blocks shell invocations of `dast-attest`/`attest`/`--human-confirmed`/`createAttestation`. |
+| **`Verified, Not Noisy`** | Never dumps raw scanner logs into reports; normalizes into the Canonical Finding Schema, enriches from `.neckbeard.json`, `.ai-audit/` (PRISM `>= 0.60`), `.edgelord.json`, and attack-surface reachability, deduplicates by SHA-256 fingerprint, and separates confirmed vs. `static-only`. | Reopens expired waivers automatically; refuses empty-evidence reverification (`RT-10`); rejects XXE, `> 32 MB` dumps, and raw secret leaks. |
+| **`Auditable Artifacts`** | Deterministically emits git-stamped (`auditCommit`, `auditTree`, `auditDirty`) `findings.sarif`, `findings.json`, `findings.csv` (formula-injection hardened), `threat-model.md`, `attack-surface.json`, `attack-graph.mmd` (emitted by default unless `--no-graph`), `security-report.html` (dark-only with embedded `assets/seal.svg`), `security-report.pdf` (deterministic zero-dep PDF 1.4 text summary), `remediation-handoff.md`, `dast-authorization-attestation.{json,md}` (when issued for remote DAST), and `.tinfoil.json`. | Always emits explicit `Not checked:` tool/coverage gaps; hands fixes cleanly to NeckBeard `/neckbeard-rerun` → `/tinfoil-reverify`. |
 
 > [!TIP]
 > **Closed-Loop Remediation with NeckBeard:** TinFoil's `security-audit/remediation-handoff.md` matches NeckBeard's exact `Audit commit`/`Audit tree`/`## Must fix` stamp format, and `.tinfoil.json` feeds directly into `NeckBeard/hooks/surface.js` (`TinFoil(Pete): 1 critical (1 DAST-verified)`) and `NeckBeard/hooks/audit-plan.js` (`+110`/`+15` risk priority boost). After engineering fixes the code and runs `/neckbeard-rerun`, run `/tinfoil-reverify` to transition resolved findings to `verified-fixed`.
 
 ---
 
-## Skills & Native Subagent
+## Included Skills, Subagent, CLI Commands & Modes
 
-| Skill / Subagent | Purpose |
-| :--- | :--- |
-| `/tinfoil` | Core 3 Gates, read-only fence, level slider (`lite \| full \| paranoid \| off`), alter-ego toggle (`pete \| petra`), and status inspector ([`skills/tinfoil/SKILL.md`](skills/tinfoil/SKILL.md)). |
-| `/tinfoil-audit` | Full SAST/SCA/DAST correlation audit, attack-surface graph fusion, deterministic artifact suite emission, and `[TINFOIL-AUDIT id=...]` wire summary ([`skills/tinfoil-audit/SKILL.md`](skills/tinfoil-audit/SKILL.md)). |
-| `/tinfoil-surface` | Builds the multi-source code-flow & attack-surface execution graph (`attack-surface.json` + `attack-graph.mmd`) fusing `rustygraphify-out/graph.json`, `.neckbeard.json`, VIBES PRISM, and a zero-dep multi-language fallback analyzer ([`skills/tinfoil-surface/SKILL.md`](skills/tinfoil-surface/SKILL.md)). |
-| `/tinfoil-dast` | Scoped loopback or attested remote DAST execution enforcing `engine/dast-gate.js` and `engine/runner.js` (`shell: false`) ([`skills/tinfoil-dast/SKILL.md`](skills/tinfoil-dast/SKILL.md)). |
-| `/tinfoil-ingest` | Universal hardened ingestion of SARIF 2.1.0 and all 10 non-SARIF webapp/SBOM/test adapters ([`skills/tinfoil-ingest/SKILL.md`](skills/tinfoil-ingest/SKILL.md)). |
-| `/tinfoil-reverify` | Targeted post-fix re-run of affected SAST rules / dynamic exploit reproducers to transition findings to `verified-fixed` ([`skills/tinfoil-reverify/SKILL.md`](skills/tinfoil-reverify/SKILL.md)). |
-| `/tinfoil-report` | Generates `findings.sarif`, `findings.json`, `findings.csv`, `threat-model.md`, `security-report.html`/`.pdf`, `remediation-handoff.md`, and `.tinfoil.json` ([`skills/tinfoil-report/SKILL.md`](skills/tinfoil-report/SKILL.md)). |
-| `/tinfoil-memory` | Enclave-aware memory inspector (`inspect \| pin \| edit \| forget \| reset`) for `$CREW_CONFIG_DIR/memory/agents/tinfoil` ([`skills/tinfoil-memory/SKILL.md`](skills/tinfoil-memory/SKILL.md)). |
-| `@tinfoil-auditor` | Read-only security auditor subagent ([`agents/tinfoil-auditor.md`](agents/tinfoil-auditor.md): `permissionMode: plan`, `maxTurns: 20`, blocks all write/recursion tools). |
+### Slash Skills & Native Subagent
+
+All skills run strictly **read-only on product source code**, writing only to allowed Tier 1 (`.tinfoil.json`, `.rainmaker-inbox.jsonl`), Tier 2 (`.security-audit/**`, excluding human-only `dast-scope.local.json`), declared deliverables (`security-audit/**` or `TINFOIL_OUT_DIR`), or enclave memory (`$CREW_CONFIG_DIR/memory/agents/tinfoil/memory.json`).
+
+| Skill / Subagent | Mode / Write Scope | Purpose |
+| :--- | :--- | :--- |
+| [`/tinfoil`](skills/tinfoil/SKILL.md) | Read-only (session state only) | Core 3 Gates, read-only fence, level slider (`lite \| full \| paranoid \| off`), alter-ego toggle (`pete \| petra`), and status inspector. |
+| [`/tinfoil-audit`](skills/tinfoil-audit/SKILL.md) | Read-only source · Tier 1/2 + deliverables | Full SAST/SCA/DAST correlation audit, attack-surface graph fusion, deterministic artifact suite emission, and `[TINFOIL-AUDIT id=...]` wire summary. |
+| [`/tinfoil-surface`](skills/tinfoil-surface/SKILL.md) | Read-only source · deliverables | Builds the multi-source code-flow & attack-surface execution graph (`attack-surface.json` + `attack-graph.mmd`) fusing `rustygraphify-out/graph.json`, `.neckbeard.json`, VIBES PRISM, `.edgelord.json`, and a zero-dep multi-language fallback analyzer. |
+| [`/tinfoil-dast`](skills/tinfoil-dast/SKILL.md) | Read-only source · Tier 2 raw traces | Scoped loopback or attested remote DAST execution enforcing `engine/dast-gate.js` and `engine/runner.js` (`shell: false`). |
+| [`/tinfoil-ingest`](skills/tinfoil-ingest/SKILL.md) | Read-only source · Tier 1 + deliverables | Universal hardened ingestion of SARIF 2.1.0 and all 12 non-SARIF webapp/SCA/secret/test adapters. |
+| [`/tinfoil-reverify`](skills/tinfoil-reverify/SKILL.md) | Read-only source · Tier 1 + deliverables | Targeted post-fix re-run of affected SAST rules / dynamic exploit reproducers / test receipts to transition findings to `verified-fixed` (or reopen regressions/expired waivers). |
+| [`/tinfoil-report`](skills/tinfoil-report/SKILL.md) | Read-only source · Tier 1 + deliverables | Generates `findings.sarif`, `findings.json`, `findings.csv`, `threat-model.md`, `attack-surface.json`, `attack-graph.mmd`, `security-report.html`/`.pdf`, `remediation-handoff.md`, and `.tinfoil.json`. |
+| [`/tinfoil-memory`](skills/tinfoil-memory/SKILL.md) | Enclave memory (`0o600`, `RT-GATE-01`) | Enclave-aware memory manager (`inspect \| pin \| edit \| forget \| reset`) for `$CREW_CONFIG_DIR/memory/agents/tinfoil/memory.json`. |
+| [`@tinfoil-auditor`](agents/tinfoil-auditor.md) | Strictly read-only subagent | Native security auditor subagent (`permissionMode: plan`, `maxTurns: 20`, `model: sonnet`, `effort: medium`, blocks `Agent`, `Task`, `TeamCreate`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`). |
+
+### CLI Commands, Flags & Activation Modes
+
+Invoke via `tinfoil <command>` (global atomic shim at `~/.local/bin/tinfoil`) or `node engine/cli.js <command>`:
+
+| Command (Aliases) | Key Flags | Purpose |
+| :--- | :--- | :--- |
+| `tools` (`doctor`, `inventory`) | — | Detect installed SAST/SCA/secret/IaC/DAST scanners on `PATH` (20-tool catalog; never auto-installs) and emit `notChecked`. |
+| `graph` (`surface`) | `--repo`, `--out`, `--max-depth`, `--max-paths`, `--skip-rustygraphify` | Build multi-source attack-surface graph (`attack-surface.json` + `attack-graph.mmd`) and seed DAST targets. |
+| `scan` (`run`) | `--scanner <id\|static\|auto>`, `--target`, `--templates`, `--wordlist`, `--dockerfile`, `--codeql-db`, `--timeout`, `--ingest`, `--out`, `--rainmaker` | Execute installed scanner(s) via `engine/runner.js` (`shell: false`), capture raw receipts to `.security-audit/raw/` (`0o600`), and optionally ingest + emit artifacts. |
+| `dast-check` (`scope-check`) | `--target <url>`, `--repo`, `--scope`, `--attestation` | Verify loopback authorization or remote scope config + SHA-256 attestation + DNS rebinding guard (`exit 2` on failure). |
+| `dast-attest` (`attest`) | `--human-confirmed`, `--repo`, `--scope`, `--out`, `--approved-by` | **Human terminal only** (blocked from agent shell by `hooks/guard.js` RT-02). Writes immutable `dast-authorization-attestation.{json,md}`. |
+| `ingest` (`audit`, `report`) | `--in <file>` (repeatable), `--format`, `--repo`, `--out`, `--persona pete\|petra`, `--no-graph`, `--rainmaker` | Ingest SARIF/adapter reports, correlate with graph & Crew peers, and emit the full deterministic artifact suite + `.tinfoil.json`. |
+| `reverify` | `--in <file>` (required, repeatable), `--touched <csv>`, `--repo`, `--out`, `--persona`, `--no-graph`, `--rainmaker` | Update `findings.json` from fresh scan/test receipts (`verified-fixed`, `still-open`, `reopened`, `regression`). Refuses empty evidence. |
+| `waive` | `--id <TF-XXX>`, `--reason <text>`, `--expires <ISO-8601-UTC>`, `--approved-by`, `--repo`, `--out` | Record a time-bounded, `RT-GATE-01`-censored waiver on an existing finding and re-emit all artifacts. |
+| `memory` | `inspect\|list`, `pin --key --value`, `edit --key --value`, `forget\|delete --key`, `reset --confirm` | Manage private `0o600` enclave memory at `$CREW_CONFIG_DIR/memory/agents/tinfoil/memory.json`. |
+
+**Activation Levels & Standby Posture:**
+- **Standalone Standby (default):** Dormant (`0` bytes on `SessionStart` and ordinary prompts; zero guard interference) until explicitly activated via `/tinfoil` (`$`/`@` prefixes also accepted), any `/tinfoil-*` sub-skill, `/crew on`, or env opt-in (`CREW_ACTIVE_PERSONA=tinfoil`, `CREW_SOLO_PERSONA=tinfoil`, `CREW_EAGER_LOAD=1`, `CREW_ENABLED=1`, `TINFOIL_LEVEL`, `TINFOIL_AUTO_ACTIVATE=1`).
+- **Levels:** `lite` · `full` (default when active) · `paranoid` (`ultra` alias) · `off` (returns to Standby).
+- **Alter-Egos:** `pete` (`Paranoid Pete`, default) ↔ `petra` (`Paranoid Petra`), switched via `/tinfoil pete|petra` or `TINFOIL_PERSONA`.
 
 ---
 
-## Two-Tier Storage (`.tinfoil.json`), Censorship & `$CREW_CONFIG_DIR` Memory
+## Two-Tier Storage (`.tinfoil.json`) & Enclave Memory
 
 TinFoil enforces a strict two-tier boundary so DAST URLs and live HTTP traces never violate Crew's `RT-GATE-01` store censorship rules:
 
-- **Tier 1 — Committed, Strictly Censored Index (`.tinfoil.json`):** Sole writer `TinFoil`, readable by `NeckBeard`, `EdgeLord`, `RedLine`, and `RainMaker`. Verified by `lib/censor.js` multi-view `RT-GATE-01` censorship (blocks URLs, non-HTTP schemes, IPs, emails, internal hostnames, local/UNC paths, Base64/JSON-escaped leaks, secrets, and static UUIDs).
-- **Tier 2 — Git-Ignored Local Evidence (`.security-audit/raw/` & `.security-audit/dast-scope.local.json`):** `0o600` local raw scanner dumps, HTTP request/response transcripts, and remote target allow-lists. Never committed and never copied into `.tinfoil.json` or `$CREW_CONFIG_DIR` memory.
+- **Tier 1 — Committed, Strictly Censored Index (`.tinfoil.json`):** Sole writer `TinFoil`, readable by `NeckBeard`, `EdgeLord`, `RedLine`, and `RainMaker`. Verified by `lib/censor.js` (`checkCrewStoreJson()`) multi-view `RT-GATE-01` censorship (blocks URLs, non-HTTP schemes, IPs, emails, internal hostnames, local/UNC paths, Base64/JSON-escaped leaks, and secrets; static UUID checks live in the separate `containsUuid()` `INV-17` helper applied to `crew-persona.json` and `presence.jsonl`).
+- **Tier 2 — Git-Ignored Local Evidence (`.security-audit/raw/` & `.security-audit/dast-scope.local.json`):** `0o600` local raw scanner dumps, HTTP request/response transcripts, and human-authored remote target allow-lists. Never committed and never copied into `.tinfoil.json` or enclave memory.
+- **Private Enclave Memory (`$CREW_CONFIG_DIR/memory/agents/tinfoil/memory.json`):** `0o600`, `O_NOFOLLOW`, bounded to `256 KiB`, strictly validated by `lib/censor.js` (`RT-GATE-01`) before every atomic write, and managed via `/tinfoil-memory` or `tinfoil memory`.
 
 ```json
 {
@@ -140,67 +178,179 @@ TinFoil enforces a strict two-tier boundary so DAST URLs and live HTTP traces ne
   "auditDirty": false,
   "posture": "fail",
   "scannersRun": ["semgrep", "zap"],
-  "counts": { "critical": 1, "high": 0, "medium": 0, "low": 0, "dastVerified": 1, "sastVerified": 0, "staticOnly": 0, "waived": 0 },
-  "artifacts": { "sarif": "security-audit/findings.sarif", "neckbeardHandoff": "security-audit/remediation-handoff.md" },
+  "counts": {
+    "critical": 1,
+    "high": 0,
+    "medium": 0,
+    "low": 0,
+    "dastVerified": 1,
+    "sastVerified": 0,
+    "staticOnly": 0,
+    "waived": 0
+  },
+  "artifacts": {
+    "sarif": "security-audit/findings.sarif",
+    "json": "security-audit/findings.json",
+    "csv": "security-audit/findings.csv",
+    "threatModel": "security-audit/threat-model.md",
+    "reportHtml": "security-audit/security-report.html",
+    "reportPdf": "security-audit/security-report.pdf",
+    "neckbeardHandoff": "security-audit/remediation-handoff.md",
+    "attackSurface": "security-audit/attack-surface.json",
+    "attackGraph": "security-audit/attack-graph.mmd"
+  },
   "findings": [
-    { "id": "TF-001", "cwe": ["CWE-89"], "cvss": 9.1, "severity": "critical", "status": "open", "verification": "dast-confirmed", "file": "src/routes/orders.js", "line": 42, "sink": "sql", "bridge": true, "tools": ["semgrep", "zap"], "artifactRef": "security-audit/findings.sarif" }
+    {
+      "id": "TF-001",
+      "cwe": ["CWE-89"],
+      "owasp": ["A03:2021"],
+      "cvss": 9.1,
+      "severity": "critical",
+      "status": "open",
+      "verification": "dast-confirmed",
+      "file": "src/routes/orders.js",
+      "line": 42,
+      "sink": "sql",
+      "bridge": true,
+      "tools": ["semgrep", "zap"],
+      "artifactRef": "security-audit/findings.sarif"
+    }
   ]
 }
 ```
 
 ---
 
-## Hosts (All 9 AI Coding Harnesses)
-
-| Harness | Flag ID | Manifest / Integration Surface |
-|---|---|---|
-| **Claude Code** | `claude` | `.claude-plugin/{plugin,marketplace}.json` + `hooks/claude-hooks.json` (unified Crew session-state compatible) |
-| **OpenAI Codex** | `codex` | `.codex-plugin/plugin.json` + `skills/*/agents/openai.yaml` (`allow_implicit_invocation: false`) |
-| **GitHub Copilot CLI** | `copilot` | `.github/plugin/plugin.json` + `.github/copilot-instructions.md` |
-| **Cursor IDE / CLI** | `cursor` | `.cursor-plugin/{plugin,marketplace}.json` + `rules/tinfoil.mdc` + `hooks/cursor-hooks.json` + `hooks/cursor-adapter.js` |
-| **Grok CLI** | `grok` | `.grok-plugin/marketplace.json` (`"source": "./"`) + root `plugin.json` + `~/.grok/config.toml` |
-| **Antigravity CLI** | `antigravity` | Root `plugin.json` + `skills/` + `agents/` (`CREW_ANTIGRAVITY_MODE=skills` 1x quota mode by default) |
-| **Gemini CLI** | `gemini` | `gemini-extension.json` + `AGENTS.md` |
-| **Pi / Oh My Pi** | `pi` | `pi-extension/index.js` + `~/.pi/agent/extensions/tinfoil` |
-| **OpenCode / Kilo Code** | `opencode` | `.opencode/plugins/tinfoil.mjs` + full package sync to `~/.config/opencode/plugins/tinfoil/` |
-
----
-
-## Quick Start & Installation
+## Quick Install & Multi-Harness Setup
 
 ```bash
 # 1. Dry-run 9-harness detection & Crew §4.5 registry check (zero disk writes)
 node scripts/install-all.js --dry-run
 
-# 2. Install across detected harnesses & register TinFoil in the Crew application
-node scripts/install-all.js
+# Machine-readable dry-run JSON report
+node scripts/install-all.js --dry-run --json
 
-# Target specific harnesses only (Crew Setup Wizard contract)
+# 2. Full install across detected harnesses + Crew registry + atomic ~/.local/bin/tinfoil CLI shim
+node scripts/install-all.js
+# or: npm run sync
+
+# 3. Target specific harnesses only (Crew Setup Wizard contract)
 node scripts/install-all.js --harness claude,cursor,antigravity
 
-# 3. Use the deterministic CLI engine directly
-node engine/cli.js tools
-node engine/cli.js graph --repo . --out security-audit
-node engine/cli.js dast-check --target http://127.0.0.1:3000
-node engine/cli.js ingest --in .security-audit/raw/semgrep.sarif --out security-audit --rainmaker
-
-# 4. Run full unit, hostile-input, RT-GATE-01, and NeckBeard/Crew integration tests
-npm test
+# 4. Antigravity reversible 1x quota switch (default: skills mode -> agents/ moved to agents.disabled/)
+node scripts/install-all.js --harness antigravity --antigravity-mode=skills   # default (1x quota)
+node scripts/install-all.js --harness antigravity --antigravity-mode=agents   # opt-in custom agent (4x quota)
+# Equivalent shorthands: --antigravity-skills | --antigravity-agents | CREW_ANTIGRAVITY_MODE=agents
 ```
 
-See [`INSTALL.md`](INSTALL.md) for detailed per-harness instructions and `$CREW_CONFIG_DIR/registry/personas/tinfoil.json` registration details.
+Every install also atomically writes the global CLI shim **`~/.local/bin/tinfoil`** (`0o755` POSIX shell wrapper) or **`~/.local/bin/tinfoil.cmd`** (`0o644` Windows batch wrapper) using `writeAtomicNoFollow` (**not** a symlink) and registers TinFoil in `$CREW_CONFIG_DIR/registry/personas/tinfoil.json` (`0o600`, default `$CREW_CONFIG_DIR=~/.config/crew`).
+
+### Hosts (All 9 AI Coding Harnesses)
+
+| Harness | Flag ID | Detection Check | Integration Surface & Install Destination | Env Overrides & Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **Claude Code** | `claude` | `claude` on `PATH` or `$CLAUDE_CONFIG_DIR` / `~/.claude` | `.claude-plugin/{plugin,marketplace}.json` + `hooks/claude-hooks.json` → `plugins/marketplaces/tinfoil` & `plugins/cache/tinfoil/tinfoil/<ver>`; updates `known_marketplaces.json`, `installed_plugins.json`, `settings.json` | `$CLAUDE_CONFIG_DIR` · prunes older cache versions |
+| **OpenAI Codex** | `codex` | `codex` on `PATH` or `$CODEX_HOME` / `~/.codex` | `.codex-plugin/plugin.json` + `skills/*/agents/openai.yaml` (`allow_implicit_invocation: false`) → `plugins/cache/tinfoil/tinfoil/<ver>` + `config.toml` | `$CODEX_HOME` · strips legacy `plugin_hooks`, prunes old caches |
+| **GitHub Copilot CLI** | `copilot` | `copilot` binary on `PATH` (**binary-only**) | `.github/plugin/plugin.json` + `.github/copilot-instructions.md` via `copilot plugin marketplace add` / `update` / `install` | Skipped when `copilot` binary is absent |
+| **Cursor IDE / CLI** | `cursor` | `cursor` / `cursor-agent` on `PATH` or `$CURSOR_CONFIG_DIR` / `~/.cursor` | `.cursor-plugin/{plugin,marketplace}.json`, `rules/tinfoil.mdc`, `skills/`, `agents/`, `hooks/cursor-adapter.js` → merges 5 events into `hooks.json` (`sessionStart`, `subagentStart`, `beforeSubmitPrompt`, `beforeShellExecution`, `preToolUse`) | `$CURSOR_CONFIG_DIR` · synced via `scripts/cursor-sync.js` |
+| **Grok CLI** | `grok` | `grok` on `PATH` or `~/.grok` | `.grok-plugin/marketplace.json` (`"source": "./"`) + root `plugin.json` → `~/.grok/installed-plugins/tinfoil-local`, `registry.json`, `config.toml` | `CREW_GROK_MODE=skills` disables `agents/` → `agents.disabled/` |
+| **Antigravity CLI** | `antigravity` | `agy` on `PATH` or `~/.gemini/config/plugins` | Root `plugin.json` + `skills/` + `agents/` → `~/.gemini/config/plugins/tinfoil` | `CREW_ANTIGRAVITY_MODE=skills` (default 1x: moves `agents/` → `agents.disabled/` and strips `"agents"` from `plugin.json`) or `agents` |
+| **Gemini CLI** | `gemini` | `gemini` on `PATH` or `~/.gemini/extensions` | `gemini-extension.json` + `AGENTS.md` → `~/.gemini/extensions/tinfoil` | Direct filtered tree sync (zero symlinks) |
+| **Pi / Oh My Pi** | `pi` | `pi` / `omp` on `PATH` or `~/.pi/agent` / `~/.pi/agent/extensions` | `pi-extension/index.js` + `skills/` → `~/.pi/agent/extensions/tinfoil` | Registers TUI status strip & `/tinfoil*` commands |
+| **OpenCode / Kilo Code** | `opencode` | `opencode` / `kilo` on `PATH` or `~/.config/opencode` | Full package sync to `~/.config/opencode/plugins/tinfoil/` + atomic ESM loader shim `~/.config/opencode/plugins/tinfoil.mjs` | Zero-symlink atomic swap + loader shim |
+
+See [`INSTALL.md`](INSTALL.md) for the complete installer flags, per-harness configuration mutations, RT-GATE-10 safety guarantees, and `$CREW_CONFIG_DIR` registry schema.
+
+---
+
+## Real Usage Examples
+
+```bash
+# 1. Inventory locally installed SAST/SCA/secret/IaC/DAST scanners (never auto-installs)
+tinfoil tools
+
+# 2. Build the multi-source attack-surface & reachability graph
+tinfoil graph --repo . --out security-audit
+
+# 3. Run all installed static/SCA/secret/IaC scanners, capture to .security-audit/raw/, ingest & emit artifacts
+tinfoil scan --scanner static --out security-audit --ingest
+
+# 4. Check DAST authorization before probing loopback or an attested remote target
+tinfoil dast-check --target http://127.0.0.1:3000
+
+# 5. Human terminal ONLY: issue an immutable remote DAST Authorization Attestation (blocked inside agent shells)
+tinfoil dast-attest --human-confirmed --approved-by "sec-lead" --out security-audit
+
+# 6. Ingest external SARIF + ZAP/Burp/Nuclei/Bandit/TruffleHog/SBOM/test reports and escalate P0s to RainMaker
+tinfoil ingest --in .security-audit/raw/semgrep.sarif --in .security-audit/raw/zap.json --out security-audit --rainmaker
+
+# 7. Targeted post-fix re-verification after NeckBeard patches and /neckbeard-rerun completes
+tinfoil reverify --in .security-audit/raw/retest-junit.xml --touched src/routes/orders.js --out security-audit
+
+# 8. Record a time-bounded, RT-GATE-01 censored waiver on an open finding
+tinfoil waive --id TF-001 --reason "Compensating WAF rule active during scheduled schema migration" --expires 2027-01-01T00:00:00Z
+
+# 9. Inspect TinFoil's private enclave memory ($CREW_CONFIG_DIR/memory/agents/tinfoil/memory.json)
+tinfoil memory inspect
+```
+
+---
+
+## Verification, Testing & Safety Guarantees
+
+Run the full zero-dependency test suite and installer dry-run check locally:
+
+```bash
+# 10 test files · 89 passing tests (unit, hostile-input, RT-GATE-01, DAST gate, live scanner E2E, Crew/NeckBeard loop)
+npm test
+
+# Verify 9-harness detection and §4.5 Crew registry payload without touching disk
+node scripts/install-all.js --dry-run --json
+```
+
+**Test Suite Coverage (10 files, 89 tests):**
+`test/attack-graph.test.js` · `test/dast-gate.test.js` · `test/e2e-crew-neckbeard.test.js` · `test/emit-runner-cli.test.js` · `test/harnesses-and-hooks.test.js` · `test/hooks-and-guard.test.js` · `test/ingest-adapters.test.js` · `test/ingest-and-correlate.test.js` · `test/live-scanners-e2e.test.js` · `test/manifests-and-installer.test.js`.
+
+**Code-Enforced Safety Invariants:**
+- **`hooks/guard.js`:** Deterministic `PreToolUse` fence covering **26 write tools** and **10 shell tools**; fails closed on empty/malformed/timed-out stdin; enforces `RT-02` lock on `dast-scope.local.json`, `dast-authorization-attestation.{json,md}`, and shell `dast-attest`/`attest`/`--human-confirmed`/`createAttestation`; detects bare/obfuscated numeric IPs (including decimal IPv4 via `isObfuscatedOrNumericIp`); blocks inline script file/network escape hatches and loopback `-L`/`--location` redirects without remote attestation.
+- **`lib/censor.js`:** Multi-view `RT-GATE-01` censorship (`checkCrewStoreJson()`) across raw, URL-decoded, Unicode-normalized, Base64-decoded, and JSON-escaped views (blocking URLs, non-HTTP schemes, IPv4/IPv6/octal/hex IPs, emails, internal hostnames, local/UNC paths, and secrets), plus the separate `containsUuid()` (`INV-17`) helper applied to `crew-persona.json` and `presence.jsonl`, CSV formula-injection escaping, and HTML XSS escaping.
+- **`engine/runner.js`:** Spawns every scanner via `spawnSync(..., { shell: false })` with strict argument arrays across the **20-scanner catalog**; enforces `engine/dast-gate.js` before any active DAST tool; never silently installs binaries and discloses every missing scanner under `Not checked:`.
+- **`lib/fs-safe.js` & `scripts/install-all.js`:** `lib/fs-safe.js` enforces zero-symlink containment (`O_NOFOLLOW`, `assertNoAncestorSymlinks`, `assertNoSymlinksInTree`), bounded regular-file reads, JSON depth caps (`<= 32`), atomic writes and staged directory swaps with rollback, and Windows shim/path helpers (`filterWindowsPathext`, `assertSafeWindowsCmdArg`, `formatWindowsCmdShim`); `scripts/install-all.js` handles Windows `.cmd` safe JS entry resolution (`resolveWindowsNpmCmdTarget`, zero `cmd.exe /c`) and scrubbed child environments (`SCRUBBED_CHILD_ENV_KEYS` / `scrubChildEnv`: `NODE_OPTIONS`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `GIT_SSH_COMMAND`, `BASH_ENV`, etc.).
+
+---
+
+## Crew Interface & Brand Assets
+
+All brand assets live on disk under `assets/` with measured pixel dimensions (HiDPI raster PNGs + crisp inline SVGs). See [`docs/brand-and-assets.md`](docs/brand-and-assets.md) for the complete visual specification.
+
+| Asset Role | Light Polarity | Dark Polarity | Measured Dimensions |
+| :--- | :--- | :--- | :--- |
+| **Primary Emblem** | [`assets/logo.png`](assets/logo.png) | [`assets/logo-dark.png`](assets/logo-dark.png) | `1024×1024` (HiDPI PNG) |
+| **Paranoid Pete Portrait** | [`assets/pete.png`](assets/pete.png) | [`assets/pete-dark.png`](assets/pete-dark.png) | `1024×1024` (HiDPI PNG) |
+| **Paranoid Petra Portrait** | [`assets/petra.png`](assets/petra.png) | [`assets/petra-dark.png`](assets/petra-dark.png) | `1024×1024` (HiDPI PNG) · alt emblem [`assets/logo-petra.png`](assets/logo-petra.png) |
+| **Dual Persona Hero** | [`assets/hero-dual.png`](assets/hero-dual.png) | [`assets/hero-dual-dark.png`](assets/hero-dual-dark.png) | `1600×760` (HiDPI PNG) |
+| **Feature Diagrams & Social Card** | [`assets/hero.png`](assets/hero.png) · [`assets/pipeline.png`](assets/pipeline.png) · [`assets/gates.png`](assets/gates.png) · [`assets/social-card.png`](assets/social-card.png) | Dark obsidian terminal theme (`#0b0e0c`) | `1376×768` (HiDPI PNG) |
+| **Header Verification Badge** | [`assets/badge.svg`](assets/badge.svg) | Dark obsidian SVG | `456×28` (SVG) |
+| **Vector Emblem & Report Seal** | [`assets/logo.svg`](assets/logo.svg) · [`assets/seal.svg`](assets/seal.svg) | Dark obsidian SVG (`seal.svg` embedded in `security-report.html`) | `256×256` (SVG) |
+| **Compact Avatar Icons** | [`assets/icons/pete.svg`](assets/icons/pete.svg) · [`assets/icons/petra.svg`](assets/icons/petra.svg) | Dark obsidian SVG | `128×128` (SVG) |
 
 ---
 
 ## Design Documentation Index
 
 | Document | Contents |
-|---|---|
+| :--- | :--- |
 | [`SPEC.md`](SPEC.md) | Master engineering & security specification, 9-harness repo layout, canonical finding schema, two-tier storage model, and read-only guardrails |
 | [`CREW_PROTOCOL.md`](CREW_PROTOCOL.md) | Single-owner store contract, `protocol.rs` wire envelope syntax, `inbox.rs` schema, and Standalone Standby / Ensemble coexistence |
-| [`INSTALL.md`](INSTALL.md) | 9-harness installation, selective `--harness` targeting, and Crew §4.5 registry registration |
+| [`INSTALL.md`](INSTALL.md) | 9-harness installation, CLI flags, atomic CLI shim, selective `--harness` targeting, RT-GATE-10 safety, and Crew §4.5 registry registration |
 | [`crew-persona.json`](crew-persona.json) | §4.5 self-describing Crew drop-in persona descriptor |
-| [`docs/dast-attestation-contract.md`](docs/dast-attestation-contract.md) | Loopback default, git-ignored `dast-scope.local.json`, interactive approval prompt, and `dast-authorization-attestation.json` / `.md` verification contract |
-| [`docs/scanner-adapters.md`](docs/scanner-adapters.md) | Universal SARIF 2.1.0 ingestion, 10 thin webapp/DAST/SBOM/test adapters, cross-tool correlation, and XXE/prompt-injection/exec hardening |
+| [`docs/dast-attestation-contract.md`](docs/dast-attestation-contract.md) | Loopback default, git-ignored `dast-scope.local.json`, interactive approval prompt, and `dast-authorization-attestation.{json,md}` verification contract |
+| [`docs/scanner-adapters.md`](docs/scanner-adapters.md) | Universal SARIF 2.1.0 ingestion, 12 thin webapp/DAST/SCA/secret/test adapters, cross-tool correlation, and XXE/prompt-injection/exec hardening |
 | [`docs/crew-integration.md`](docs/crew-integration.md) | Bidirectional read-only integration contract with `NeckBeard`, `EdgeLord`, `RedLine`, `RainMaker`, and VIBES |
 | [`docs/brand-and-assets.md`](docs/brand-and-assets.md) | Visual identity & Crew Universe monochrome comic-ink sticker asset pack brief (`Paranoid Pete` ↔ `Paranoid Petra`) |
+
+---
+
+## License & Crew Universe
+
+Licensed under the [MIT License](./LICENSE). Part of the [Crew Universe](https://thecrewis.here) (`DomainCraft` squad · `pipelinePriority: 200`).

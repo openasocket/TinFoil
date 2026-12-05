@@ -29,19 +29,35 @@ TinFoil's art direction mirrors NeckBeard's high-contrast **monochrome hand-inke
 
 ---
 
-## 3. Required Asset Pack (`assets/`)
+## 3. On-Disk Asset Pack (`assets/`)
 
-| Asset | Dimensions / Format | Purpose |
+TinFoil ships **18 on-disk visual assets** (**5 SVGs** and **13 PNGs**):
+
+| Asset | Format & Measured Dimensions | Purpose |
 |---|---|---|
-| `assets/logo.png` | `1024x1280` PNG (transparent / white bg) | Primary monochrome black-ink portrait of Paranoid Pete (light-mode README) |
-| `assets/logo-dark.png` | `1024x1280` PNG (transparent / dark bg) | Inverted high-contrast ink portrait for dark-mode README |
-| `assets/logo-petra.png` | `1024x1280` PNG | Matching monochrome ink portrait of Paranoid Petra (alter-ego switcher) |
-| `assets/hero.png` | `1600x840` PNG | Dark-terminal hero card: left side shows correlated SARIF + DAST verification snippet over ghosted cyan-tinted TinFoil portrait; right side shows `TinFoil` title + 3 Gates (`Scoped & Attested`, `Verified, Not Noisy`, `Auditable Artifacts`) + 9-harness strip |
-| `assets/gates.png` | `1600x640` PNG | 3-pillar dark-terminal diagram of the 3 Gates + Remote DAST Attestation Lock |
-| `assets/pipeline.png` | `1600x640` PNG | Visual diagram of `NeckBeard (.neckbeard.json)` ↔ `TinFoil (SAST/DAST/SARIF)` ↔ `/neckbeard-rerun` closed loop |
-| `assets/badge.svg` & `assets/badge.png` | `456x28` SVG/PNG | README verification shield (`TinFoil Verified · Scoped & Attested · SARIF + DAST`) |
-| `assets/seal.svg` & `assets/seal.png` | `256x256` SVG/PNG | Circular embossed security attestation seal stamped onto HTML/PDF reports |
-| `assets/social-card.png` | `1280x640` PNG | GitHub OpenGraph social preview card |
+| `assets/badge.svg` | SVG `456×28` (`viewBox="0 0 456 28"`) | README verification shield (visible text: `TinFoil Verified \| Scoped & Attested \| SARIF 2.1.0 + DAST`) |
+| `assets/logo.svg` | SVG `256×256` (`viewBox="0 0 256 256"`) | Scalable vector emblem for UI & package distribution |
+| `assets/seal.svg` | SVG `256×256` (`viewBox="0 0 256 256"`) | Circular embossed security attestation seal embedded inline in `security-report.html` only (not `security-report.pdf`) |
+| `assets/icons/pete.svg` | SVG `128×128` (`viewBox="0 0 128 128"`) | Vector icon for Paranoid Pete |
+| `assets/icons/petra.svg` | SVG `128×128` (`viewBox="0 0 128 128"`) | Vector icon for Paranoid Petra |
+| `assets/logo.png` | PNG `1024×1024` (RGBA) | Primary monochrome black-ink portrait of Paranoid Pete (light-mode README) |
+| `assets/logo-dark.png` | PNG `1024×1024` (RGBA) | Inverted high-contrast ink portrait for dark-mode README |
+| `assets/logo-petra.png` | PNG `1024×1024` (RGBA) | Matching monochrome ink portrait of Paranoid Petra (alter-ego switcher) |
+| `assets/pete.png` | PNG `1024×1024` (RGBA) | High-resolution Paranoid Pete character portrait (light theme) |
+| `assets/pete-dark.png` | PNG `1024×1024` (RGBA) | High-resolution Paranoid Pete character portrait (dark theme) |
+| `assets/petra.png` | PNG `1024×1024` (RGBA) | High-resolution Paranoid Petra character portrait (light theme) |
+| `assets/petra-dark.png` | PNG `1024×1024` (RGBA) | High-resolution Paranoid Petra character portrait (dark theme) |
+| `assets/hero-dual.png` | PNG `1600×760` (RGBA) | Dual-persona hero illustration (Paranoid Pete & Paranoid Petra, light theme) |
+| `assets/hero-dual-dark.png` | PNG `1600×760` (RGBA) | Dual-persona hero illustration (Paranoid Pete & Paranoid Petra, dark theme) |
+| `assets/hero.png` | PNG `1376×768` (RGB) | Dark-terminal hero card showcasing TinFoil, the 3 Gates, and harness posture |
+| `assets/gates.png` | PNG `1376×768` (RGB) | 3-pillar dark-terminal diagram of the 3 Gates + Remote DAST Attestation Lock |
+| `assets/pipeline.png` | PNG `1376×768` (RGB) | Visual diagram of `NeckBeard (.neckbeard.json)` ↔ `TinFoil (SAST/DAST/SARIF)` ↔ `/neckbeard-rerun` closed loop |
+| `assets/social-card.png` | PNG `1376×768` (RGB) | GitHub OpenGraph social preview card |
+
+### Packaging & Sync Distribution
+
+- `package.json` (`"files"`) ships only `assets/*.svg` and `assets/icons/*.svg`.
+- The 13 PNG assets stay in the repository for README and GitHub presentation and are intentionally excluded by `scripts/install-all.js` when syncing plugin files into local AI coding harnesses.
 
 ---
 
