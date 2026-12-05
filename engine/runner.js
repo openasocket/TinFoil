@@ -8,7 +8,10 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { assertDastAuthorized } = require('./dast-gate');
+const { validateConfigFileBeforeRun } = require('./config-validator');
+const { isEnclaveMode, resolvePinnedMirror } = require('./datasets');
 const {
+  assertNoSymlinksInTree,
   filterWindowsPathext,
   getHomeDir,
   resolveContainedPath,
@@ -58,8 +61,17 @@ function findBinary(binName, env = process.env, options = {}) {
   const pathSep = isWin ? ';' : ':';
   const rawDirs = String((env && env.PATH) || '').split(pathSep).filter(Boolean);
   const extraDirs = (isWin || !includeDefaultDirs)
-    ? []
-    : ['/opt/homebrew/bin', '/usr/local/bin', path.join(home, '.local', 'bin')];
+    ? (isWin && includeDefaultDirs
+      ? [path.join(home, 'scoop', 'shims'), path.join(home, 'go', 'bin'), path.join(home, '.local', 'bin')]
+      : [])
+    : [
+      '/opt/homebrew/bin',
+      '/usr/local/bin',
+      '/home/linuxbrew/.linuxbrew/bin',
+      path.join(home, '.local', 'bin'),
+      path.join(home, 'go', 'bin'),
+      '/Applications/ZAP.app/Contents/Java',
+    ];
   const dirs = [...new Set([...rawDirs, ...extraDirs])];
   const exts = isWin ? filterWindowsPathext(env && env.PATHEXT) : [''];
 
@@ -103,6 +115,38 @@ function formatNotChecked(missing = []) {
   return missing.map((m) => `${m.id} (not installed on PATH)`);
 }
 
+function isOfflineMode(opts = {}, env = process.env) {
+  if (opts && (opts.offline === true || opts.enclave === true)) return true;
+  return isEnclaveMode(env, opts);
+}
+
+function validateNucleiTemplatePathRecursive(tplPath) {
+  validateConfigFileBeforeRun('nuclei', tplPath);
+  if (!fs.existsSync(tplPath)) return;
+  const st = fs.lstatSync(tplPath);
+  if (!st.isDirectory()) return;
+  assertNoSymlinksInTree(tplPath, 'nuclei template directory');
+  const stack = [tplPath];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1));
+    for (const ent of entries) {
+      const child = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        stack.push(child);
+      } else if (ent.isFile() && /\.(?:ya?ml)$/i.test(ent.name)) {
+        validateConfigFileBeforeRun('nuclei', child, { requireExists: true });
+      }
+    }
+  }
+}
+
+function resolveRunnerMirror(kind, opts = {}, env = process.env) {
+  if (opts && opts.useMirrors === false) return null;
+  const mirror = resolvePinnedMirror(kind, env, { enclave: isOfflineMode(opts, env) });
+  return mirror && mirror.available && mirror.mirrorPath ? mirror : null;
+}
+
 function buildDastArgs(toolId, targetUrl, auth, outFile, scannerOptions = {}) {
   const rpsNum = Math.max(1, Number((auth && auth.maxRps) || 5) || 5);
   const maxMinNum = Math.max(1, Number((auth && auth.maxDurationMinutes) || 30) || 30);
@@ -111,6 +155,7 @@ function buildDastArgs(toolId, targetUrl, auth, outFile, scannerOptions = {}) {
   const mode = (auth && auth.mode) || 'active-safe';
   const excludedPaths = Array.isArray(auth && auth.excludedPaths) ? auth.excludedPaths : [];
   const opts = scannerOptions && typeof scannerOptions === 'object' ? scannerOptions : {};
+  const optEnv = (opts.env && typeof opts.env === 'object') ? opts.env : process.env;
 
   if (mode === 'passive' && ACTIVE_ONLY_DAST_TOOLS.has(toolId)) {
     const err = new Error(`Active-only DAST scanner "${toolId}" is forbidden under passive mode authorization`);
@@ -126,55 +171,94 @@ function buildDastArgs(toolId, targetUrl, auth, outFile, scannerOptions = {}) {
 
   switch (toolId) {
     case 'nuclei': {
-      const args = [
-        '-u', targetUrl,
-        '-jsonl',
-        '-o', outFile,
+      // Config/template flags first; Gate-1 non-overridable flags (-rl, -max-redirects 0, -no-interactsh, -disable-update-check) strictly last
+      const args = ['-u', targetUrl, '-jsonl', '-o', outFile];
+      const templates = Array.isArray(opts.templates)
+        ? opts.templates
+        : (opts.templates ? [opts.templates] : []);
+      let effectiveTemplateCount = 0;
+      for (const tpl of templates) {
+        if (typeof tpl === 'string' && tpl.trim()) {
+          validateNucleiTemplatePathRecursive(tpl.trim());
+          args.push('-t', tpl.trim());
+          effectiveTemplateCount += 1;
+        }
+      }
+      if (effectiveTemplateCount === 0 || opts.includeMirrorTemplates === true) {
+        const mirror = resolveRunnerMirror('nuclei-templates', opts, optEnv);
+        if (mirror) {
+          args.push('-t', mirror.mirrorPath);
+          effectiveTemplateCount += 1;
+        }
+      }
+      if (mode === 'passive' && effectiveTemplateCount === 0) {
+        args.push('-tags', 'exposure,misconfig,tech,ssl,headers');
+      }
+      if (Array.isArray(opts.excludeTags) && opts.excludeTags.length > 0 && effectiveTemplateCount === 0) {
+        const cleanTags = opts.excludeTags.filter((t) => typeof t === 'string' && /^[a-z0-9-]+$/i.test(t));
+        if (cleanTags.length > 0) args.push('-etags', cleanTags.join(','));
+      }
+      if (Number.isInteger(opts.timeoutSeconds) && opts.timeoutSeconds > 0) {
+        args.push('-timeout', String(opts.timeoutSeconds));
+      }
+      // Non-overridable Gate 1 enforcement flags always appended after config/template flags
+      args.push(
         '-rl', rps,
         '-max-redirects', '0',
         '-no-interactsh',
         '-disable-update-check',
         '-max-host-error', '10',
         '-silent',
-        '-no-color',
-      ];
-      if (Number.isInteger(opts.timeoutSeconds) && opts.timeoutSeconds > 0) {
-        args.push('-timeout', String(opts.timeoutSeconds));
-      }
-      const templates = Array.isArray(opts.templates)
-        ? opts.templates
-        : (opts.templates ? [opts.templates] : []);
-      for (const tpl of templates) {
-        if (typeof tpl === 'string' && tpl.trim()) {
-          args.push('-t', tpl.trim());
-        }
-      }
-      if (mode === 'passive' && templates.length === 0) {
-        args.push('-tags', 'exposure,misconfig,tech,ssl,headers');
-      }
+        '-no-color'
+      );
       return args;
     }
     case 'ffuf': {
-      const args = ['-u', `${targetUrl.replace(/\/$/, '')}/FUZZ`, '-o', outFile, '-of', 'json', '-rate', rps, '-maxtime', String(maxMinNum * 60)];
+      const args = ['-u', `${targetUrl.replace(/\/$/, '')}/FUZZ`, '-o', outFile, '-of', 'json'];
       if (typeof opts.wordlist === 'string' && opts.wordlist.trim()) {
+        validateConfigFileBeforeRun('ffuf', opts.wordlist.trim());
         args.push('-w', opts.wordlist.trim());
       }
+      args.push('-rate', rps, '-maxtime', String(maxMinNum * 60));
       return args;
     }
-    case 'dalfox':
+    case 'dalfox': {
       // Dalfox does not follow redirects unless --follow-redirects is passed; avoid invalid --follow-redirects=false
-      return ['url', targetUrl, '--format', 'json', '--output', outFile, '--delay', String(Math.ceil(1000 / rpsNum)), '--no-color'];
+      const args = ['url', targetUrl, '--format', 'json', '--output', outFile];
+      if (typeof opts.param === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,47}$/.test(opts.param.trim())) {
+        args.push('-p', opts.param.trim());
+      }
+      args.push('--delay', String(Math.ceil(1000 / rpsNum)), '--no-color');
+      return args;
+    }
     case 'zap': {
       const binName = String(opts.binaryName || '').toLowerCase();
       if (binName === 'zap.sh' || binName === 'zaproxy') {
         return ['-cmd', '-quickurl', targetUrl, '-quickout', outFile];
       }
-      return ['-t', targetUrl, '-J', outFile, '-m', maxMin];
+      const args = ['-t', targetUrl, '-J', outFile];
+      if (typeof opts.configPath === 'string' && opts.configPath.trim()) {
+        validateConfigFileBeforeRun('zap', opts.configPath.trim());
+        args.push('-c', opts.configPath.trim());
+      }
+      args.push('-m', maxMin);
+      return args;
     }
-    case 'nikto':
-      return ['-h', targetUrl, '-Format', 'json', '-output', outFile, '-maxtime', `${maxMin}m`, '-nofollowredirects'];
+    case 'nikto': {
+      const args = ['-h', targetUrl, '-Format', 'json', '-output', outFile];
+      if (typeof opts.tuning === 'string' && /^[0-9a-cx]+$/i.test(opts.tuning.trim())) {
+        args.push('-Tuning', opts.tuning.trim());
+      }
+      args.push('-maxtime', `${maxMin}m`, '-nofollowredirects');
+      return args;
+    }
     case 'wapiti': {
-      const args = ['-u', targetUrl, '-f', 'json', '-o', outFile, '--max-scan-time', String(maxMinNum * 60), '--scope', 'folder'];
+      const args = ['-u', targetUrl, '-f', 'json', '-o', outFile];
+      if (Array.isArray(opts.modules) && opts.modules.length > 0) {
+        const cleanMods = opts.modules.filter((m) => typeof m === 'string' && /^[a-z0-9_]+$/i.test(m));
+        if (cleanMods.length > 0) args.push('-m', cleanMods.join(','));
+      }
+      args.push('--max-scan-time', String(maxMinNum * 60), '--scope', 'folder');
       if (origin) {
         for (const p of excludedPaths) {
           args.push('-x', `${origin}${p}`);
@@ -183,33 +267,36 @@ function buildDastArgs(toolId, targetUrl, auth, outFile, scannerOptions = {}) {
       return args;
     }
     case 'schemathesis': {
-      const args = [
-        'run',
-        targetUrl,
-        '--junit-xml', outFile,
-        '--rate-limit', `${rps}/s`,
-        '--max-response-time', '15000',
-        '--request-timeout', '15000',
-      ];
+      const args = ['run', targetUrl, '--junit-xml', outFile];
       if (mode === 'passive') {
         args.push('--checks', 'not_a_server_error,status_code_conformance');
+      } else if (typeof opts.checks === 'string' && /^[a-z0-9_,]+$/i.test(opts.checks.trim())) {
+        args.push('--checks', opts.checks.trim());
       }
+      args.push('--rate-limit', `${rps}/s`, '--max-response-time', '15000', '--request-timeout', '15000');
       for (const p of excludedPaths) {
         args.push('--exclude-path', p);
       }
       return args;
     }
-    case 'sqlmap':
-      return [
-        '-u', targetUrl,
+    case 'sqlmap': {
+      const args = ['-u', targetUrl];
+      if (typeof opts.configPath === 'string' && opts.configPath.trim()) {
+        validateConfigFileBeforeRun('sqlmap', opts.configPath.trim());
+        args.push('-c', opts.configPath.trim());
+      }
+      // Non-overridable Gate 1 enforcement flags strictly after -c
+      args.push(
         '--batch',
         '--disable-coloring',
         '--ignore-redirects',
         '--level', mode === 'active-full' ? '3' : '1',
         '--risk', mode === 'active-full' ? '2' : '1',
         '--delay', String(Math.max(0.1, Math.round((1 / rpsNum) * 10) / 10)),
-        '--output-dir', path.dirname(outFile),
-      ];
+        '--output-dir', path.dirname(outFile)
+      );
+      return args;
+    }
     default:
       throw new Error(`Unsupported DAST scanner ID: ${toolId}`);
   }
@@ -217,31 +304,112 @@ function buildDastArgs(toolId, targetUrl, auth, outFile, scannerOptions = {}) {
 
 function buildStaticScannerArgs(toolId, repoRoot, outFile, scannerOptions = {}) {
   const opts = scannerOptions && typeof scannerOptions === 'object' ? scannerOptions : {};
+  const optEnv = (opts.env && typeof opts.env === 'object') ? opts.env : process.env;
+  const offline = isOfflineMode(opts, optEnv);
+  const cfgPath = typeof opts.configPath === 'string' && opts.configPath.trim() ? opts.configPath.trim() : null;
+  if (cfgPath) validateConfigFileBeforeRun(toolId, cfgPath);
   switch (toolId) {
-    case 'semgrep':
-      return ['scan', '--config', 'auto', '--sarif', '--output', outFile, '--metrics=off', repoRoot];
+    case 'semgrep': {
+      const customRules = typeof opts.customRules === 'string' && opts.customRules.trim()
+        ? opts.customRules.trim()
+        : null;
+      if (customRules) {
+        validateConfigFileBeforeRun('semgrep', customRules);
+      }
+
+      let mirrorPath = null;
+      if (typeof opts.semgrepRulesMirror === 'string' && opts.semgrepRulesMirror.trim()) {
+        validateConfigFileBeforeRun('semgrep', opts.semgrepRulesMirror.trim(), { requireExists: true });
+        mirrorPath = opts.semgrepRulesMirror.trim();
+      } else {
+        const mirror = resolveRunnerMirror('semgrep-rules', opts, optEnv);
+        if (mirror) mirrorPath = mirror.mirrorPath;
+      }
+
+      const args = ['scan'];
+      if (mirrorPath) {
+        args.push('--config', mirrorPath);
+        if (customRules) args.push('--config', customRules);
+      } else if (offline) {
+        if (customRules) {
+          args.push('--config', customRules);
+        } else {
+          const err = new Error('Offline/enclave mode blocks `semgrep --config auto`: sync pinned `semgrep-rules` mirror under $CREW_CONFIG_DIR/datasets/semgrep-rules or pass local customRules');
+          err.code = 'OFFLINE_MIRROR_REQUIRED';
+          err.exitCode = 2;
+          throw err;
+        }
+      } else {
+        args.push('--config', 'auto');
+        if (customRules) args.push('--config', customRules);
+      }
+      args.push('--sarif', '--output', outFile, '--metrics=off', repoRoot);
+      return args;
+    }
     case 'codeql':
       return ['database', 'analyze', opts.codeqlDb || path.join(path.dirname(outFile), 'codeql-db'), '--format=sarif-latest', `--output=${outFile}`];
-    case 'trivy':
-      return ['fs', '--format', 'sarif', '--output', outFile, '--quiet', repoRoot];
-    case 'grype':
-      return [`dir:${repoRoot}`, '-o', 'sarif', '--file', outFile, '-q'];
-    case 'syft':
-      return ['scan', `dir:${repoRoot}`, '-o', `cyclonedx-json=${outFile}`];
-    case 'gitleaks':
-      return ['detect', '--source', repoRoot, '--report-format', 'sarif', '--report-path', outFile, '--no-banner', '--redact'];
-    case 'trufflehog':
-      return ['filesystem', repoRoot, '--json', '--no-update'];
-    case 'osv-scanner':
-      return ['scan', '--format', 'sarif', '--output', outFile, '-r', repoRoot];
-    case 'bandit':
-      return ['-r', repoRoot, '-f', 'json', '-o', outFile];
-    case 'gosec':
-      return ['-fmt=sarif', `-out=${outFile}`, './...'];
-    case 'checkov':
-      return ['-d', repoRoot, '-o', 'sarif', '--output-file-path', path.dirname(outFile)];
-    case 'hadolint':
-      return ['-f', 'sarif', opts.dockerfile || path.join(repoRoot, 'Dockerfile')];
+    case 'trivy': {
+      const args = ['fs', '--format', 'sarif', '--output', outFile, '--quiet'];
+      if (offline) args.push('--offline-scan', '--skip-db-update', '--skip-check-update');
+      if (cfgPath) args.push('--config', cfgPath);
+      args.push(repoRoot);
+      return args;
+    }
+    case 'grype': {
+      const args = [`dir:${repoRoot}`, '-o', 'sarif', '--file', outFile, '-q'];
+      if (cfgPath) args.push('-c', cfgPath);
+      return args;
+    }
+    case 'syft': {
+      const args = ['scan', `dir:${repoRoot}`, '-o', `cyclonedx-json=${outFile}`];
+      if (cfgPath) args.push('-c', cfgPath);
+      return args;
+    }
+    case 'gitleaks': {
+      const args = ['detect', '--source', repoRoot, '--report-format', 'sarif', '--report-path', outFile, '--no-banner', '--redact'];
+      if (cfgPath) args.push('-c', cfgPath);
+      return args;
+    }
+    case 'trufflehog': {
+      const args = ['filesystem', repoRoot, '--json', '--no-update'];
+      if (typeof opts.excludePaths === 'string' && opts.excludePaths.trim()) {
+        validateConfigFileBeforeRun('trufflehog', opts.excludePaths.trim());
+        args.push('--exclude-paths', opts.excludePaths.trim());
+      }
+      return args;
+    }
+    case 'osv-scanner': {
+      const args = ['scan', '--format', 'sarif', '--output', outFile, '-r'];
+      if (offline) args.push('--offline');
+      if (cfgPath) args.push('--config', cfgPath);
+      args.push(repoRoot);
+      return args;
+    }
+    case 'bandit': {
+      const args = ['-r', repoRoot, '-f', 'json', '-o', outFile];
+      if (cfgPath) args.push('-c', cfgPath);
+      return args;
+    }
+    case 'gosec': {
+      const args = ['-fmt=sarif', `-out=${outFile}`];
+      if (cfgPath) args.push('-conf', cfgPath);
+      args.push('./...');
+      return args;
+    }
+    case 'checkov': {
+      const args = ['-d', repoRoot, '-o', 'sarif', '--output-file-path', path.dirname(outFile)];
+      if (cfgPath) args.push('--config-file', cfgPath);
+      return args;
+    }
+    case 'hadolint': {
+      const args = ['-f', 'sarif'];
+      if (cfgPath) args.push('--config', cfgPath);
+      const targets = Array.isArray(opts.dockerfiles) && opts.dockerfiles.length > 0
+        ? opts.dockerfiles.filter((d) => typeof d === 'string' && d.trim())
+        : [opts.dockerfile || path.join(repoRoot, 'Dockerfile')];
+      args.push(...targets);
+      return args;
+    }
     default:
       throw new Error(`Unsupported static scanner ID: ${toolId}`);
   }
@@ -364,6 +532,8 @@ async function runScanner({
   scopePath = null,
   attestationPath = null,
   scannerOptions = {},
+  offline = undefined,
+  enclave = undefined,
   timeoutMs = 120000,
   maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
   env = process.env,
@@ -404,8 +574,14 @@ async function runScanner({
 
   const opts = {
     ...(scannerOptions && typeof scannerOptions === 'object' ? scannerOptions : {}),
+    ...(typeof offline === 'boolean' ? { offline } : {}),
+    ...(typeof enclave === 'boolean' ? { enclave } : {}),
+    env: (scannerOptions && scannerOptions.env && typeof scannerOptions.env === 'object')
+      ? scannerOptions.env
+      : env,
     binaryName: path.basename(toolInfo.binary),
   };
+  const effectiveOffline = isOfflineMode(opts, opts.env);
 
   // Pre-flight checks when executing real binaries so missing prerequisites fail cleanly
   if (spawnFn === spawnSync) {
@@ -452,9 +628,19 @@ async function runScanner({
     fs.mkdirSync(path.dirname(outFile), { recursive: true, mode: 0o700 });
   }
 
+  const childEnv = effectiveOffline
+    ? {
+      ...env,
+      SEMGREP_SEND_METRICS: 'off',
+      GRYPE_DB_AUTO_UPDATE: 'false',
+      TRIVY_SKIP_DB_UPDATE: 'true',
+      TRIVY_OFFLINE_SCAN: 'true',
+    }
+    : env;
+
   const res = runCommand(toolInfo.binary, args, {
     cwd: repoRoot,
-    env,
+    env: childEnv,
     timeoutMs,
     maxOutputBytes,
     spawnFn,
@@ -495,6 +681,7 @@ async function runScanner({
     format: spec.format,
     binary: toolInfo.binary,
     args,
+    offline: effectiveOffline,
     status: res.status,
     signal: res.signal,
     timedOut: res.timedOut,
@@ -513,6 +700,7 @@ module.exports = {
   SCANNER_CATALOG,
   DEFAULT_MAX_OUTPUT_BYTES,
   MAX_RAW_CAPTURE_BYTES,
+  isOfflineMode,
   findBinary,
   detectInstalledScanners,
   formatNotChecked,

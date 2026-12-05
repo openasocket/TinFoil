@@ -36,6 +36,32 @@ const MAX_PATHS = 500;
 const MAX_NODES = 8000;
 const MAX_BFS_EXPANSIONS = 4000;
 
+const REACHABILITY_FACTORS = Object.freeze({
+  unguardedEntry: 1.0,
+  guardedEntry: 0.75,
+  graphAbsent: 0.5,
+  unreachableStatic: 0.25,
+});
+
+function computeReachabilityFactor(reachability, { hasAttackGraph = true } = {}) {
+  if (reachability && typeof reachability === 'object') {
+    if (typeof reachability.reachabilityFactor === 'number' && Number.isFinite(reachability.reachabilityFactor)) {
+      return Math.max(0, Math.min(1, Math.round(reachability.reachabilityFactor * 100) / 100));
+    }
+    if (reachability.reachableFromEntry) {
+      return reachability.unguardedPath
+        ? REACHABILITY_FACTORS.unguardedEntry
+        : REACHABILITY_FACTORS.guardedEntry;
+    }
+    if (reachability.unreachableStatic) {
+      return REACHABILITY_FACTORS.unreachableStatic;
+    }
+  }
+  return hasAttackGraph
+    ? REACHABILITY_FACTORS.unreachableStatic
+    : REACHABILITY_FACTORS.graphAbsent;
+}
+
 const SKIP_DIRS = new Set([
   '.git', 'node_modules', 'target', 'dist', 'build', 'out', 'coverage', '.next', '.nuxt',
   '.venv', 'venv', '__pycache__', 'vendor', '.security-audit', 'security-audit',
@@ -887,13 +913,17 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
   // Build quick file-level reachability index for engine/correlate.js (null-prototype to prevent prototype collisions)
   const reachableByFile = Object.create(null);
   for (const p of paths) {
+    const reachabilityFactor = p.unguarded
+      ? REACHABILITY_FACTORS.unguardedEntry
+      : REACHABILITY_FACTORS.guardedEntry;
     for (const nodeId of p.chain) {
       const f = nodeId.split('::')[0];
       const prev = reachableByFile[f];
-      if (!prev || p.riskScore > prev.riskScore || (p.unguarded && !prev.unguarded)) {
+      if (!prev || p.riskScore > prev.riskScore || (p.unguarded && !prev.unguardedPath)) {
         reachableByFile[f] = {
           reachableFromEntry: true,
           unguardedPath: p.unguarded,
+          reachabilityFactor,
           entryRoute: p.entryRoute,
           entryMethod: p.entryMethod,
           sink: p.sink,
@@ -1026,6 +1056,8 @@ module.exports = {
   MAX_FILES_SCANNED,
   MAX_DEPTH,
   MAX_PATHS,
+  REACHABILITY_FACTORS,
+  computeReachabilityFactor,
   toRepoRelPath,
   loadRustyGraphify,
   analyzeFileSecuritySignals,
