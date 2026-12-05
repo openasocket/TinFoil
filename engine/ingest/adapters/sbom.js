@@ -1,7 +1,13 @@
 'use strict';
 // Thin Adapter: CycloneDX JSON, SPDX JSON, Trivy JSON, & Grype JSON SBOM / SCA extractor.
 
-const { MAX_FINDINGS, buildCanonicalFinding, parseBoundedJson } = require('../common');
+const {
+  MAX_FINDINGS,
+  buildCanonicalFinding,
+  normalizeAdvisoryIds,
+  normalizePackageName,
+  parseBoundedJson,
+} = require('../common');
 const { sanitizeText } = require('../../../lib/censor');
 
 function parseOptionalScore(val) {
@@ -68,12 +74,24 @@ function ingestSbomJsonText(rawText, options = {}) {
   const findings = [];
 
   if (doc.bomFormat === 'CycloneDX' || Array.isArray(doc.components)) {
+    const compByRef = new Map();
     for (const c of (doc.components || []).slice(0, MAX_FINDINGS)) {
       if (!c || typeof c !== 'object') continue;
+      const compName = sanitizeText(c.name, 120);
+      const compPurl = sanitizeText(c.purl, 200);
+      const normPkg = normalizePackageName(compName || compPurl || '');
+      if (normPkg) {
+        if (typeof c['bom-ref'] === 'string' && c['bom-ref'].trim()) {
+          compByRef.set(c['bom-ref'].trim(), normPkg);
+        }
+        if (typeof c.purl === 'string' && c.purl.trim()) {
+          compByRef.set(c.purl.trim(), normPkg);
+        }
+      }
       components.push({
-        name: sanitizeText(c.name, 120),
+        name: compName,
         version: sanitizeText(c.version, 64),
-        purl: sanitizeText(c.purl, 200),
+        purl: compPurl,
         licenses: Array.isArray(c.licenses)
           ? c.licenses.map((l) => sanitizeText((l && l.license && (l.license.id || l.license.name)) || (l && l.expression), 64)).filter(Boolean)
           : [],
@@ -85,9 +103,43 @@ function ingestSbomJsonText(rawText, options = {}) {
       if (!v || typeof v !== 'object') continue;
       const rating = pickBestCycloneDxRating(v.ratings);
       const score = parseOptionalScore(rating.score);
+      const advisories = normalizeAdvisoryIds([
+        v.id,
+        v.aliases,
+        Array.isArray(v.references) ? v.references.map((r) => (r && typeof r === 'object' ? [r.id, r.url] : r)) : null,
+        Array.isArray(v.advisories) ? v.advisories.map((a) => (a && typeof a === 'object' ? [a.title, a.url] : a)) : null,
+        v.description,
+        v.detail,
+      ]);
+      let packageName = normalizePackageName(
+        v.packageName ||
+        (typeof v.package === 'string' ? v.package : (v.package && v.package.name)) ||
+        ''
+      );
+      if (!packageName && Array.isArray(v.affects)) {
+        for (const aff of v.affects) {
+          if (!aff || typeof aff !== 'object' || typeof aff.ref !== 'string') continue;
+          const refKey = aff.ref.trim();
+          const mapped = compByRef.get(refKey);
+          if (mapped) {
+            packageName = mapped;
+            break;
+          }
+          const parsed = normalizePackageName(refKey);
+          if (parsed) {
+            packageName = parsed;
+            break;
+          }
+        }
+      }
+      if (!packageName && components.length === 1) {
+        packageName = normalizePackageName(components[0].name || components[0].purl || '');
+      }
       findings.push(buildCanonicalFinding({
         title: `${v.id || 'Advisory'}: ${v.description || 'Vulnerable dependency'}`,
         cwe: Array.isArray(v.cwes) && v.cwes.length > 0 ? v.cwes.map((n) => `CWE-${n}`) : ['CWE-1104'],
+        advisories,
+        packageName,
         cvss: { version: '3.1', score, vector: rating.vector || '' },
         severity: rating.severity || '',
         verification: 'sast-confirmed',
@@ -152,9 +204,25 @@ function ingestSbomJsonText(rawText, options = {}) {
         }
         const cvss = extractTrivyCvss(v.CVSS);
         const sevRaw = v.Severity && String(v.Severity).toUpperCase() !== 'UNKNOWN' ? v.Severity : '';
+        const advisories = normalizeAdvisoryIds([
+          v.VulnerabilityID,
+          v.Aliases,
+          v.VendorIDs,
+          v.References,
+          v.Title,
+          v.Description,
+        ]);
+        const packageName = normalizePackageName(
+          v.PkgName ||
+          (v.PkgIdentifier && v.PkgIdentifier.PURL) ||
+          v.PkgID ||
+          ''
+        );
         findings.push(buildCanonicalFinding({
           title: `${v.VulnerabilityID || 'Advisory'}: ${v.Title || v.PkgName || 'Vulnerable dependency'}`,
           cwe: Array.isArray(v.CweIDs) && v.CweIDs.length > 0 ? v.CweIDs : ['CWE-1104'],
+          advisories,
+          packageName,
           cvss: { version: '3.1', score: cvss.score, vector: cvss.vector },
           severity: sevRaw,
           verification: 'sast-confirmed',
@@ -196,9 +264,22 @@ function ingestSbomJsonText(rawText, options = {}) {
         : (String(v.severity || '').toLowerCase() === 'negligible' ? 'info' : '');
       const locPath = (Array.isArray(art.locations) && art.locations[0] && art.locations[0].path) || options.manifestFile || 'package-lock.json';
       const fixVers = v.fix && Array.isArray(v.fix.versions) && v.fix.versions.length > 0 ? v.fix.versions.join(', ') : '';
+      const relatedIds = Array.isArray(m.relatedVulnerabilities)
+        ? m.relatedVulnerabilities.map((rv) => (rv && typeof rv === 'object' ? [rv.id, rv.urls] : null))
+        : null;
+      const advisories = normalizeAdvisoryIds([
+        v.id,
+        v.aliases,
+        relatedIds,
+        v.urls,
+        v.description,
+      ]);
+      const packageName = normalizePackageName(art.name || art.purl || '');
       findings.push(buildCanonicalFinding({
         title: `${v.id || 'Advisory'}: ${art.name ? `${art.name}@${art.version || ''}` : 'Vulnerable dependency'}`,
         cwe: ['CWE-1104'],
+        advisories,
+        packageName,
         cvss: { version: '3.1', score: cvss.score, vector: cvss.vector },
         severity: sevRaw,
         verification: 'sast-confirmed',
