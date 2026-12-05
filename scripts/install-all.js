@@ -129,9 +129,9 @@ function scrubChildEnv(env = process.env) {
 function readCurrentVersion() {
   try {
     const pkg = readJsonObjectBounded(path.join(ROOT, 'package.json'), MAX_MANIFEST_BYTES, 'package.json');
-    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.1.3';
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.1.4';
   } catch {
-    return '0.1.3';
+    return '0.1.4';
   }
 }
 

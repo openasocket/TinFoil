@@ -22,7 +22,7 @@
   <img src="https://img.shields.io/badge/fence-Read--Only%20Source%20%26%20Fail--Closed%20DAST%20Lock-111714?style=flat-square&labelColor=0b0e0c&color=ef4444" alt="Read-Only Source and Fail-Closed DAST Lock">
   <img src="https://img.shields.io/badge/store-.tinfoil.json%20%C2%B7%20Two--Tier%20%2B%20Enclave%20Memory-111714?style=flat-square&labelColor=0b0e0c&color=38bdf8" alt=".tinfoil.json Two-Tier + Enclave Memory">
   <img src="https://img.shields.io/badge/harnesses-9%20AI%20Coding%20Agents-111714?style=flat-square&labelColor=0b0e0c&color=f59e0b" alt="9 AI Coding Agent Harnesses">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/version-v0.1.3%20%C2%B7%20MIT-111714?style=flat-square&labelColor=0b0e0c&color=22c55e" alt="v0.1.3 MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/version-v0.1.4%20%C2%B7%20MIT-111714?style=flat-square&labelColor=0b0e0c&color=22c55e" alt="v0.1.4 MIT"></a>
 </p>
 
 <p align="center">
@@ -301,14 +301,14 @@ tinfoil memory inspect
 Run the full zero-dependency test suite and installer dry-run check locally:
 
 ```bash
-# 10 test files · 89 passing tests (unit, hostile-input, RT-GATE-01, DAST gate, live scanner E2E, Crew/NeckBeard loop)
+# 10 test files · 90 passing tests (unit, hostile-input, RT-GATE-01, DAST gate, live scanner E2E, Crew/NeckBeard loop)
 npm test
 
 # Verify 9-harness detection and §4.5 Crew registry payload without touching disk
 node scripts/install-all.js --dry-run --json
 ```
 
-**Test Suite Coverage (10 files, 89 tests):**
+**Test Suite Coverage (10 files, 90 tests):**
 `test/attack-graph.test.js` · `test/dast-gate.test.js` · `test/e2e-crew-neckbeard.test.js` · `test/emit-runner-cli.test.js` · `test/harnesses-and-hooks.test.js` · `test/hooks-and-guard.test.js` · `test/ingest-adapters.test.js` · `test/ingest-and-correlate.test.js` · `test/live-scanners-e2e.test.js` · `test/manifests-and-installer.test.js`.
 
 **Code-Enforced Safety Invariants:**

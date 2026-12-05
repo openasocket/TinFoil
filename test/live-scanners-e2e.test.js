@@ -27,8 +27,10 @@ function initGitRepo(dir) {
   execFileSync('git', ['init', '-q'], { cwd: dir });
   execFileSync('git', ['config', 'user.email', 'tinfoil-test@example.com'], { cwd: dir });
   execFileSync('git', ['config', 'user.name', 'TinFoil Test'], { cwd: dir });
+  execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: dir });
+  execFileSync('git', ['config', 'tag.gpgsign', 'false'], { cwd: dir });
   execFileSync('git', ['add', '-A'], { cwd: dir });
-  execFileSync('git', ['commit', '-q', '-m', 'init vulnerable test app'], { cwd: dir });
+  execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '--no-gpg-sign', '-q', '-m', 'init vulnerable test app'], { cwd: dir });
 }
 
 test('new ingest adapters: TruffleHog JSONL/array and Bandit native JSON parse and redact secrets', () => {
@@ -270,7 +272,7 @@ test('CLI memory, waive, and global ~/.local/bin/tinfoil installer shim work end
 });
 
 const hasNuclei = Boolean(findBinary('nuclei'));
-test('LIVE E2E: real /opt/homebrew/bin/nuclei scans vulnerable 127.0.0.1 web app -> ingest -> redact -> fix -> reverify verified-fixed', { skip: !hasNuclei }, async (t) => {
+test('LIVE E2E: real nuclei scans vulnerable 127.0.0.1 web app -> ingest -> redact -> fix -> reverify verified-fixed', { skip: !hasNuclei }, async (t) => {
   const tmp = mkTmp('tinfoil-live-nuclei-');
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
@@ -514,7 +516,7 @@ test('LIVE E2E: real /opt/homebrew/bin/nuclei scans vulnerable 127.0.0.1 web app
 });
 
 const hasSyft = Boolean(findBinary('syft'));
-test('LIVE E2E: real /opt/homebrew/bin/syft scans fixture repo -> CycloneDX SBOM -> ingest', { skip: !hasSyft }, async (t) => {
+test('LIVE E2E: real syft scans fixture repo -> CycloneDX SBOM -> ingest', { skip: !hasSyft }, async (t) => {
   const tmp = mkTmp('tinfoil-live-syft-');
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 

@@ -13,4 +13,6 @@ node_modules/
 .ai-audit/
 .agents/hooks.json
 .agents/mcp_config.json
+.claude/settings.local.json
+.grok/
 *.vibes-backup.json
