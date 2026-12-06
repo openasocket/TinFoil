@@ -48,11 +48,14 @@
   },
   "bin": {
     "tinfoil": "./engine/cli.js",
-    "tinfoil-sync": "./scripts/install-all.js"
+    "tinfoil-sync": "./scripts/install-all.js",
+    "tinfoil-install-tools": "./scripts/install-tools.js"
   },
   "scripts": {
     "test": "node --test test/*.test.js",
     "sync": "node scripts/install-all.js",
-    "install:all": "node scripts/install-all.js"
+    "install:all": "node scripts/install-all.js",
+    "install:tools": "node scripts/install-tools.js",
+    "check:tools": "node scripts/install-tools.js --check --datasets --rules-sync"
   }
 }
