@@ -70,9 +70,12 @@ const RESERVED_SYSTEM_WIRE_TAGS = new Set(['CREW-PUSHBACK', 'CREW-SYNC', 'DYNAMI
 const ALLOWED_DESCRIPTOR_KEYS = new Set([
   'schemaVersion', 'id', 'handle', 'version', 'kind', 'squad', 'pipelinePriority',
   'storeFile', 'wireEnvelope', 'alterEgos', 'themePosture', 'gates', 'pushbackDomain',
-  'skills', 'memoryNamespace', 'enclaveAware', 'installerScript', 'installerTargets',
+  'skills', 'memoryNamespace', 'enclaveAware', 'installerScript', 'installerTargets', 'tooling',
 ]);
 const ALLOWED_ALTER_EGO_KEYS = new Set(['id', 'name']);
+const ALLOWED_TOOLING_KEYS = new Set(['engine', 'toolInstaller', 'datasets', 'foundryBuiltins']);
+const TOOLING_PATH_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+const TOOLING_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const VALID_KINDS = new Set(['universal', 'domaincraft', 'community']);
 const VALID_SQUADS = new Set(['governance', 'build', 'ops', 'growth', 'domaincraft']);
 const VALID_THEMES = new Set(['dual-adaptive', 'dark-only', 'multi-theme']);
@@ -170,6 +173,51 @@ function hasForbiddenProtoKeys(obj, depth = 0) {
   return false;
 }
 
+function isSafeRepoRelativePath(value) {
+  if (typeof value !== 'string') return false;
+  if (value.length === 0 || value.length > 256) return false;
+  if (value !== value.trim()) return false;
+  if (value.includes('\0') || value.includes('\\') || value.includes('://') || value.includes('..')) return false;
+  if (/^[A-Za-z]:/.test(value)) return false;
+  if (value.startsWith('/') || value.startsWith('~')) return false;
+  const segments = value.split('/');
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..' || !TOOLING_PATH_SEGMENT_RE.test(seg)) return false;
+  }
+  return path.posix.normalize(value) === value;
+}
+
+function validateToolingMetadata(tooling) {
+  if (!isPlainObject(tooling)) {
+    return { valid: false, reason: 'tooling must be a plain object' };
+  }
+  for (const tk of Object.keys(tooling)) {
+    if (!ALLOWED_TOOLING_KEYS.has(tk)) {
+      return { valid: false, reason: `unknown tooling field "${tk}" rejected` };
+    }
+  }
+  if (tooling.engine !== undefined && !isSafeRepoRelativePath(tooling.engine)) {
+    return { valid: false, reason: 'invalid tooling.engine: must be a repo-relative non-traversal path' };
+  }
+  if (tooling.toolInstaller !== undefined && !isSafeRepoRelativePath(tooling.toolInstaller)) {
+    return { valid: false, reason: 'invalid tooling.toolInstaller: must be a repo-relative non-traversal path' };
+  }
+  for (const listField of ['datasets', 'foundryBuiltins']) {
+    if (tooling[listField] !== undefined) {
+      const list = tooling[listField];
+      if (!Array.isArray(list) || list.length > 32) {
+        return { valid: false, reason: `invalid tooling.${listField}: expected array (max 32 entries)` };
+      }
+      for (const item of list) {
+        if (typeof item !== 'string' || item.includes('..') || !TOOLING_ID_RE.test(item)) {
+          return { valid: false, reason: `invalid tooling.${listField} entry` };
+        }
+      }
+    }
+  }
+  return { valid: true };
+}
+
 function validatePersonaDescriptor(rawOrObj, opts = {}) {
   let rawText = '';
   let parsed = rawOrObj;
@@ -202,6 +250,9 @@ function validatePersonaDescriptor(rawOrObj, opts = {}) {
     if (!ALLOWED_DESCRIPTOR_KEYS.has(k)) return { valid: false, reason: `unknown field "${k}" rejected` };
     if (opts.fromRegistry && k === 'installerTargets') {
       return { valid: false, reason: 'installerTargets must be stripped from drop-in registry descriptors' };
+    }
+    if (opts.fromRegistry && k === 'tooling') {
+      return { valid: false, reason: 'tooling must be stripped from drop-in registry descriptors' };
     }
   }
 
@@ -259,6 +310,11 @@ function validatePersonaDescriptor(rawOrObj, opts = {}) {
   }
   if (!Array.isArray(parsed.skills) || parsed.skills.length > 32) {
     return { valid: false, reason: 'invalid skills' };
+  }
+
+  if (parsed.tooling !== undefined) {
+    const toolingCheck = validateToolingMetadata(parsed.tooling);
+    if (!toolingCheck.valid) return toolingCheck;
   }
 
   let priority = Number(parsed.pipelinePriority);
@@ -452,6 +508,8 @@ module.exports = {
   getCrewConfigDir,
   getPersonasRegistryDir,
   getPresenceLogPath,
+  isSafeRepoRelativePath,
+  validateToolingMetadata,
   validatePersonaDescriptor,
   loadRegisteredPersonas,
   getDynamicPeerStoreFiles,

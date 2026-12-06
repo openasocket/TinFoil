@@ -819,6 +819,35 @@ test('ensemble.js descriptor validation, registry discovery, anti-hijack clampin
   assert.equal(ensemble.validatePersonaDescriptor('{"__proto__":{"polluted":true}}').valid, false, 'proto key rejected');
   assert.equal(ensemble.validatePersonaDescriptor(JSON.stringify({ ...validDesc, handle: '550e8400-e29b-41d4-a716-446655440000' })).valid, false, 'UUID rejected');
   assert.equal(ensemble.validatePersonaDescriptor(JSON.stringify({ ...validDesc, installerTargets: {} }), { fromRegistry: true }).valid, false, 'installerTargets rejected from registry');
+  assert.equal(ensemble.validatePersonaDescriptor(JSON.stringify({
+    ...validDesc,
+    tooling: {
+      engine: 'engine/cli.js',
+      toolInstaller: 'scripts/install-tools.js',
+      datasets: ['cisa-kev-epss', 'osv-rustsec'],
+      foundryBuiltins: [],
+    },
+  }), { fromRegistry: false }).valid, true, 'valid repo-relative tooling accepted when !fromRegistry');
+  assert.equal(ensemble.validatePersonaDescriptor(JSON.stringify({
+    ...validDesc,
+    tooling: { engine: 'engine/cli.js', toolInstaller: 'scripts/install-tools.js' },
+  }), { fromRegistry: true }).valid, false, 'tooling rejected from registry');
+  for (const badPath of ['/etc/passwd', '../escape.js', 'engine/../escape.js', 'https://evil.test/cli.js', 'file:///etc/passwd', 'C:/evil.js', 'scripts\\install-tools.js', '~/evil.js', '', './engine/cli.js']) {
+    assert.equal(
+      ensemble.validatePersonaDescriptor(JSON.stringify({ ...validDesc, tooling: { engine: badPath } }), { fromRegistry: false }).valid,
+      false,
+      `hostile tooling.engine "${badPath}" rejected`
+    );
+    assert.equal(
+      ensemble.validatePersonaDescriptor(JSON.stringify({ ...validDesc, tooling: { toolInstaller: badPath } }), { fromRegistry: false }).valid,
+      false,
+      `hostile tooling.toolInstaller "${badPath}" rejected`
+    );
+  }
+  assert.equal(ensemble.validatePersonaDescriptor(JSON.stringify({ ...validDesc, tooling: { unknownKey: true } }), { fromRegistry: false }).valid, false, 'unknown tooling key rejected');
+  assert.equal(ensemble.validatePersonaDescriptor(JSON.stringify({ ...validDesc, tooling: 'bad' }), { fromRegistry: false }).valid, false, 'non-object tooling rejected');
+  assert.equal(ensemble.validatePersonaDescriptor(JSON.stringify({ ...validDesc, tooling: { datasets: ['../bad'] } }), { fromRegistry: false }).valid, false, 'invalid tooling.datasets entry rejected');
+  assert.equal(ensemble.validatePersonaDescriptor(JSON.stringify({ ...validDesc, tooling: { foundryBuiltins: 'not-array' } }), { fromRegistry: false }).valid, false, 'non-array tooling.foundryBuiltins rejected');
   assert.equal(ensemble.validatePersonaDescriptor(JSON.stringify({ ...validDesc, id: 'con', storeFile: '.con.json', memoryNamespace: 'memory/agents/con' })).valid, false, 'Windows device name rejected');
   assert.equal(ensemble.validatePersonaDescriptor(JSON.stringify({ ...validDesc, id: 'crew' })).valid, false, 'reserved id rejected');
   assert.equal(ensemble.validatePersonaDescriptor(JSON.stringify({ ...validDesc, wireEnvelope: '[NECKBEARD-DONE]' })).valid, false, 'official wire tag hijack rejected');
@@ -994,10 +1023,11 @@ test('install-all.js and cursor-sync.js perform real multi-harness installs, ide
     assert.ok(tinfoilMatcher.includes(tok), `RT-08: Cursor preToolUse matcher missing ${tok}`);
   }
 
-  // Verify Crew registry descriptor (no installerTargets) & presence.jsonl persona_installed
+  // Verify Crew registry descriptor (no installerTargets or tooling) & presence.jsonl persona_installed
   const regPath = path.join(crewDir, 'registry', 'personas', 'tinfoil.json');
   const regDesc = JSON.parse(fs.readFileSync(regPath, 'utf8'));
   assert.equal('installerTargets' in regDesc, false);
+  assert.equal('tooling' in regDesc, false);
   assert.equal(ensemble.validatePersonaDescriptor(fs.readFileSync(regPath, 'utf8'), { expectedStem: 'tinfoil', fromRegistry: true }).valid, true);
 
   // 2. Idempotent upgrade run (second sync)
