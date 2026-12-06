@@ -3,6 +3,9 @@
 .security-audit/dast-scope.local.json
 .security-audit/*.local.json
 
+# Local bulky HTML/PDF/SARIF reports routed via --local-reports (NEVER commit)
+.local/
+
 # OS / editor / tool artifacts
 .DS_Store
 node_modules/
