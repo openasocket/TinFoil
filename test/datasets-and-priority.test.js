@@ -32,6 +32,7 @@ const {
   mergeTwoFindings,
 } = require('../engine/correlate');
 const { ingestText } = require('../engine/ingest');
+const { buildCanonicalFinding } = require('../engine/ingest/common');
 const {
   buildDastArgs,
   buildStaticScannerArgs,
@@ -947,4 +948,112 @@ test('runner.js: selects pinned local Semgrep rules instead of --config auto, ke
     () => buildDastArgs('nuclei', 'http://127.0.0.1:3000', auth, outFile, { env: { CREW_CONFIG_DIR: symMirrorCfg } }),
     (err) => err && err.code === 'DATASET_SYMLINK_REJECTED'
   );
+});
+
+test('Phase 1 security verifier regressions: quoted YAML keys, loopback-prefix URLs, mirror dotfiles, dangling/nested symlinks, and dast-confirmed VEX precedence', (t) => {
+  const auth = { mode: 'active-safe', maxRps: 5, maxDurationMinutes: 10, excludedPaths: [] };
+  const tmpOut = mkTempDir(t, 'tinfoil-p1-sec-out-');
+  const outFile = path.join(tmpOut, 'out.jsonl');
+
+  // 1. Quoted YAML protocol keys & loopback-prefix external URLs must be rejected
+  const bypassPayloads = [
+    {
+      label: 'quoted "code": key',
+      expectedCode: 'NUCLEI_FORBIDDEN_PROTOCOL',
+      body: 'id: quoted-code\ninfo:\n  name: x\n"code":\n  - engine: [sh]\n    source: id\nhttp:\n  - method: GET\n    path:\n      - "{{BaseURL}}/"\n',
+    },
+    {
+      label: "quoted 'headless': key",
+      expectedCode: 'NUCLEI_FORBIDDEN_PROTOCOL',
+      body: "id: quoted-headless\ninfo:\n  name: x\n'headless':\n  - steps: []\nhttp:\n  - method: GET\n    path:\n      - \"{{BaseURL}}/\"\n",
+    },
+    {
+      label: 'localhost.evil.com URL bypass',
+      expectedCode: 'NUCLEI_EXTERNAL_URL',
+      body: 'id: ext-localhost-sub\ninfo:\n  name: x\nhttp:\n  - method: GET\n    path:\n      - "https://localhost.evil.com/exfil"\n',
+    },
+    {
+      label: '127.0.0.1.evil.com URL bypass',
+      expectedCode: 'NUCLEI_EXTERNAL_URL',
+      body: 'id: ext-127-sub\ninfo:\n  name: x\nhttp:\n  - method: GET\n    path:\n      - "http://127.0.0.1.evil.com/exfil"\n',
+    },
+    {
+      label: 'localhost@evil.com userinfo URL bypass',
+      expectedCode: 'NUCLEI_EXTERNAL_URL',
+      body: 'id: ext-userinfo\ninfo:\n  name: x\nhttp:\n  - method: GET\n    path:\n      - "https://localhost@evil.com/exfil"\n',
+    },
+  ];
+  for (const bp of bypassPayloads) {
+    const cfgDir = mkTempDir(t, 'tinfoil-bypass-');
+    writeDatasetBundle(cfgDir, 'nuclei-templates', { 'http/bypass.yaml': bp.body });
+    assert.throws(
+      () => resolvePinnedMirror('nuclei-templates', { CREW_CONFIG_DIR: cfgDir }),
+      (err) => err && err.code === bp.expectedCode,
+      `must reject ${bp.label}`
+    );
+  }
+
+  // 2. Unverified dotfile (.semgrepignore) inside pinned mirror must be rejected
+  const dotCfg = mkTempDir(t, 'tinfoil-dotfile-');
+  writeDatasetBundle(dotCfg, 'semgrep-rules', {
+    'rules/sqli.yaml': 'rules:\n  - id: sqli\n    pattern: query($X)\n    message: sqli\n    languages: [javascript]\n    severity: ERROR\n',
+  });
+  fs.writeFileSync(path.join(dotCfg, 'datasets', 'semgrep-rules', 'rules', '.semgrepignore'), '*\n', 'utf8');
+  assert.throws(
+    () => resolvePinnedMirror('semgrep-rules', { CREW_CONFIG_DIR: dotCfg }),
+    (err) => err && err.code === 'MIRROR_UNVERIFIED_FILE'
+  );
+
+  // 3. Dangling symlink & nested symlink in semgrepRulesMirror dir must fail closed
+  const symDir = mkTempDir(t, 'tinfoil-sym-');
+  const danglingLink = path.join(symDir, 'dangling.yaml');
+  fs.symlinkSync(path.join(symDir, 'does-not-exist.yaml'), danglingLink);
+  assert.throws(
+    () => buildDastArgs('nuclei', 'http://127.0.0.1:3000', auth, outFile, { templates: [danglingLink], useMirrors: false }),
+    /symlink/i
+  );
+
+  const nestedRulesDir = path.join(symDir, 'rules-pack');
+  fs.mkdirSync(path.join(nestedRulesDir, 'sub'), { recursive: true });
+  const outsideFile = path.join(tmpOut, 'outside-rule.yaml');
+  fs.writeFileSync(outsideFile, 'rules: []\n', 'utf8');
+  fs.symlinkSync(outsideFile, path.join(nestedRulesDir, 'sub', 'linked.yaml'));
+  assert.throws(
+    () => buildStaticScannerArgs('semgrep', symDir, path.join(tmpOut, 'semgrep.sarif'), {
+      semgrepRulesMirror: nestedRulesDir,
+      useMirrors: false,
+    }),
+    /symlink/i
+  );
+
+  // 4. dast-confirmed SCA finding on a statically unused/non-entry package keeps reachabilityFactor 1.0 & vexStatus 'affected'
+  const repoDir = mkTempDir(t, 'tinfoil-dast-vex-repo-');
+  fs.writeFileSync(path.join(repoDir, 'package.json'), JSON.stringify({
+    name: 'dast-vex-app',
+    dependencies: { 'dyn-pkg': '1.0.0' },
+  }));
+  fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(repoDir, 'src', 'worker.js'), "const dyn = require('dyn-pkg');\nmodule.exports = () => dyn.run();\n");
+  const pkgReach = buildPackageReachabilityIndex(repoDir, { reachableByFile: {} });
+  assert.equal(pkgReach.packages['dyn-pkg'].reachabilityFactor, 0.45);
+  assert.equal(pkgReach.packages['dyn-pkg'].vexStatus, 'under_investigation');
+
+  const dastSca = buildCanonicalFinding({
+    tool: 'nuclei',
+    ruleId: 'CVE-2025-44444',
+    title: 'Runtime-confirmed exploit in dyn-pkg',
+    severity: 'high',
+    cvss: 8.1,
+    verification: 'dast-confirmed',
+    sink: 'supply',
+    packageName: 'dyn-pkg',
+    advisories: ['CVE-2025-44444'],
+    route: '/api/render',
+    cwe: 'CWE-502',
+    evidence: 'Confirmed dynamic exploit',
+  });
+  const correlated = correlateFindings([dastSca], { packageReachability: pkgReach });
+  assert.equal(correlated.findings.length, 1);
+  assert.equal(correlated.findings[0].exploitPriority.reachabilityFactor, 1);
+  assert.equal(correlated.findings[0].exploitPriority.vexStatus, 'affected');
 });
