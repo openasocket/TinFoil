@@ -12,7 +12,9 @@ This guide is the locked bidirectional integration contract between **`TinFoil`*
 | `.tinfoil.json` | **TinFoil** | NeckBeard, EdgeLord, RedLine, RainMaker | Yes (default `shared: true`) | Strict (no URLs, IPs, emails, paths, secrets) |
 | `.security-audit/raw/**` | **TinFoil** | TinFoil only | **Never** (git-ignored) | Raw local evidence (`0o600`) |
 | `.security-audit/dast-scope.local.json` & `dast-authorization-attestation.{json,md}` | **Human operator only** (model/tool writes hard-blocked by `hooks/guard.js` under RT-02) | TinFoil (`engine/dast-gate.js`), Human, RedLine | `dast-scope.local.json`: **Never** (git-ignored); attestation receipts: User choice | Contains target origins (`0o600` local scope; never copied into `.tinfoil.json`) |
-| `security-audit/**` (deliverables) | **TinFoil** | Human, CI, RedLine, NeckBeard (`/neckbeard-rerun`) | User choice | Redacted tokens/cookies/secrets |
+| `security-audit/**` (deliverables) | **TinFoil** | Human, CI, RedLine, EdgeLord, NeckBeard (`/neckbeard-rerun`) | User choice | Redacted tokens/cookies/secrets; includes `crew-handoff.json` (`<= 8 KiB`, `RT-GATE-01` censored) & tamper-evident `audit-manifest.json` |
+| `.local/security-audit/**` (optional `--local-reports`) | **TinFoil** | Human, local CI/tools | **Never** (git-ignored) | Same redacted deliverables isolated off the tracked repo root while `.tinfoil.json` remains committed Tier 1 |
+| `$CREW_CONFIG_DIR/datasets/<id>/**` | `crew datasets sync` / opt-in `scripts/install-tools.js --datasets --rules-sync` | **TinFoil** (`engine/datasets.js`, RO, zero network I/O) | **Never** (local user config dir) | SHA-256 checksum-verified offline intel bundles & pinned local rule mirrors (`--enclave` capable) |
 | `$CREW_CONFIG_DIR/memory/agents/tinfoil/memory.json` | **TinFoil** | TinFoil | **Never** (local user config dir) | Strict (no URLs, IPs, emails, paths, secrets) |
 | `.rainmaker-inbox.jsonl` | Append: Any Crew peer; Drain: **RainMaker** | All Crew peers | Yes | Strict (`< 4096B`, LF-only, censored) |
 | `.ai-audit/**` | **VIBES CLI** (`vibes`/`vibecheck`/`vibetrace`) | NeckBeard, TinFoil, all Crew peers (RO) | Yes | Immutable provenance |
@@ -113,9 +115,11 @@ sequenceDiagram
 
 - **`EdgeLord` (Red-Team & Chaos, priority `60`):**
   - TinFoil reads `.edgelord.json` open breaches as verified findings.
-  - EdgeLord can read `.tinfoil.json` high-severity `static-only` findings to craft custom concurrency/business-logic/boundary-escape PoCs that automated scanners miss.
+  - EdgeLord consumes TinFoil's compact `<= 8 KiB` sanitized handoff brief (`security-audit/crew-handoff.json`, or on-demand `tinfoil handoff --target edgelord --json` via `engine/emit/crew-handoff.js`) as well as `.tinfoil.json` high-severity `static-only` findings to craft targeted live reproducers using normalized `route`, `method`, `cwe`, `capec`, bounded `callChain` (max 6 hops), `priorityScore`, `kev`, `epss`, and `reachabilityFactor` without loading raw SARIF blobs into context.
+- **`NeckBeard` (Build & Engineering, priority `40`):**
+  - Alongside `security-audit/remediation-handoff.md` (for `/neckbeard-rerun`), `tinfoil handoff --target neckbeard --json` emits a `<= 8 KiB` `RT-GATE-01`-censored JSON brief prioritizing patch targets (`file`, `line`, `sink`, `isBridge`, `packageName`, `vexStatus`, `priorityScore`, `sarifRef`).
 - **`RedLine` (Legal, Privacy & Compliance, priority `110`):**
-  - RedLine consumes TinFoil's emitted artifacts (`findings.sarif`, `dast-authorization-attestation.md`, `threat-model.md`, `security-report.pdf`) as technical audit evidence for SOC 2, HIPAA, CMMC, ISO 27001, and GDPR assessments rather than running code scanners itself.
+  - RedLine consumes TinFoil's emitted artifacts (`findings.sarif`, `dast-authorization-attestation.md`, `threat-model.md`, `security-report.pdf`, and tamper-evident `audit-manifest.json` verified via `tinfoil verify --json`) as technical audit evidence for SOC 2, HIPAA, CMMC, ISO 27001, and GDPR assessments rather than running code scanners itself.
 - **`RainMaker` (Product & Value Triage, priority `20`):**
   - TinFoil appends sanitized, `< 4096B` LF-only `InboxItem` proposals (`id`, `kind: "safe-gate-breach" | "security-gate"`, `from: "tinfoil"`, `persona: "Paranoid Pete"|"Paranoid Petra"`, `status: "pending"`, `safeGateBreach: true`, `timestampIso`) to `.rainmaker-inbox.jsonl` so critical/high vulnerabilities enter `crates/crew-core/src/inbox.rs` and the prioritized backlog cleanly.
 
@@ -133,3 +137,72 @@ To guarantee `NeckBeard/hooks/surface.js` and `NeckBeard/hooks/audit-plan.js` pa
   - `status`: `"open"` | `"in-remediation"` | `"verified-fixed"` | `"waived"` | `"false-positive"`
   - `verification`: `"dast-confirmed"` | `"sast-confirmed"` | `"test-confirmed"` | `"static-only"` | `"unconfirmed"`
 - **Zero sensitive tokens anywhere in `.tinfoil.json`:** Must pass the same multi-view censorship regex as `NeckBeard/hooks/surface.js` (`checkCrewStoreJson`) — no `http://`, `https://`, IPv4, emails, internal hostnames, absolute local paths, or credential prefixes.
+
+---
+
+## 7. Offline Datasets, SBOM Reachability, `EPSS × KEV × Reachability`, Provenance & Advisory Fencing
+
+### 7.1 Offline `$CREW_CONFIG_DIR/datasets/` Integration & Pinned Rule Mirrors (`engine/datasets.js`)
+
+TinFoil enriches findings and runs offline rules with **zero outbound network I/O** (`--enclave` / `CREW_ENCLAVE=1` capable). Every bundle under `$CREW_CONFIG_DIR/datasets/<id>/` is verified for canonical root containment, ancestor/tree symlink absence (`O_NOFOLLOW`), size bounds (`<= 32 MiB` per file, `<= 256 KiB` for `current.json`), and constant-time SHA-256 checksum parity (`crypto.timingSafeEqual`) before any data is read or any mirror is activated:
+
+| Dataset ID | Kind | Contents & Offline Behavior |
+| :--- | :--- | :--- |
+| `cisa-kev-epss` | `intel` | CISA Known Exploited Vulnerabilities (KEV) JSON + FIRST EPSS daily scores CSV. |
+| `osv-rustsec` | `intel` | Offline NVD / OSV / RUSTSEC vulnerability advisory index (JSON, NDJSON, or read-only SQLite) resolving CVE/GHSA/OSV/RUSTSEC aliases and packages. |
+| `mitre-cwe-capec` | `intel` | MITRE CWE → CAPEC attack-pattern mapping, with a compact built-in OWASP core fallback when unsynced. |
+| `semgrep-rules` | `mirror` | Pinned local Semgrep community rules mirror validated read-only by `engine/config-validator.js`. |
+| `nuclei-templates` | `mirror` | Pinned local Nuclei HTTP-only templates mirror; rejects symlinks, non-HTTP protocols (`code:`, `headless:`, `javascript:`, `file:`, `dns:`, `network:`, `tcp:`, `websocket:`, `whois:`), `interactsh`, and external non-loopback URLs. |
+
+- When a dataset is absent, TinFoil degrades gracefully to `missing` and records an explicit `Not checked:` disclosure; any checksum mismatch or symlink traversal fails closed.
+- Inspect status or run bounded `<= 8 KiB` queries via `tinfoil datasets status --enclave --json` or `tinfoil datasets query --cve CVE-... --json`.
+- Sync or inspect local bundles explicitly via `node scripts/install-tools.js --check --datasets --rules-sync` (`npm run check:tools`) or `node scripts/install-tools.js --datasets --rules-sync` (delegates to `crew datasets sync` with `shell: false`, never `curl | sh`, and refuses remote syncs under `--enclave`).
+
+### 7.2 Package-to-Entrypoint SBOM Reachability (`engine/sbom-reach.js`) & `EPSS × KEV × Reachability` (`engine/correlate.js`)
+
+- **SBOM Reachability (`engine/sbom-reach.js`):** Scans non-test production source files (JS/TS, Python, Go, Rust; read-only, `O_NOFOLLOW`, `<= 600` files, `<= 512 KiB`/file), extracts third-party package imports, and joins them onto `attackSurface.reachableByFile` so every dependency receives a deterministic reachability factor and VEX status:
+  - `1.00` (`affected`): imported by an unguarded entry-reachable file (also applied to `dast-confirmed` / `test-confirmed` findings).
+  - `0.75` (`affected`): imported by a guarded entry-reachable file.
+  - `0.45` (`under_investigation`): imported in non-entry production source (`0.50` when the attack graph is absent).
+  - `0.25` (`not_affected`): unused or dev-only dependency (also applied to unreachable static SAST hits).
+- **Exploit-Priority Scoring (`0–100`):** `computeExploitPriority()` in `engine/correlate.js` combines KEV, EPSS, CVSS, and attack-graph/SBOM reachability:
+  - **KEV active (`basis: "epss-kev-reachability"`):** `(70 + 20 * effectiveEpss + 10 * (cvss / 10)) * reachabilityFactor` (where `effectiveEpss = epss ?? 0.75`).
+  - **EPSS without KEV (`basis: "epss-kev-reachability"`):** `(65 * epss + 35 * (cvss / 10)) * reachabilityFactor`.
+  - **Unsynced / offline fallback (`basis: "cvss-reachability-fallback"`):** `(cvss / 10) * 100 * reachabilityFactor`.
+
+### 7.3 Tamper-Evident `audit-manifest.json`, Baseline `diff` Gating & `.local/security-audit/` Isolation
+
+- **`audit-manifest.json` & `tinfoil verify` (`engine/emit/manifest.js`):** Every `emitAllArtifacts()` run writes `audit-manifest.json` with deterministic `O_NOFOLLOW` SHA-256 digests for every emitted artifact (including `findings.sarif`, `findings.json`, `crew-handoff.json`, `.tinfoil.json`, and optional `attack-surface.json`/`custom-configs/`), verified dataset/mirror provenance, and optional `attestationSha256`. Run `tinfoil verify [--out <dir>] [--local-reports] [--json]` (`<= 8 KiB` output; exits `0` on clean match, `2` fail-closed on any tampered, missing, symlinked, or out-of-root file).
+- **Baseline Regression Diff Gate (`engine/diff.js`):** `tinfoil diff --base <findings.json|sarif> --head <findings.json|sarif> [--fail-on critical|high|medium|kev] [--json]` compares canonical SHA-256 fingerprints across two snapshots, emits a `<= 8 KiB` `RT-GATE-01`-censored regression report (new, resolved, unchanged, KEV, and bridge regressions), and exits `3` when the `--fail-on` gate trips.
+- **Bulky Report Isolation (`--local-reports`):** Passing `--local-reports` to `scan`, `ingest`, `audit`, `report`, `reverify`, `waive`, `handoff`, or `verify` routes bulky deliverables (`security-report.html`/`.pdf`, `findings.sarif`, `findings.json`, `audit-manifest.json`) to `.local/security-audit/` while keeping the strictly censored `.tinfoil.json` index at the repository root.
+
+### 7.4 Read-Only MCP / API Advisory Fencing (`engine/mcp-advisory.js`, `INV-16`)
+
+- Defines read-only advisory connector templates aligned with Crew's `mcp_connectors.rs`: `github-advisory` (`GITHUB_TOKEN`), `osv-api` (optional `OSV_API_TOKEN`), and `nvd-api` (`NVD_API_KEY`).
+- **Enclave hard-block:** All remote connectors have `enclaveAllowed: false` and are hard-blocked under `--enclave` or `CREW_ENCLAVE=1`, returning an offline fallback directive pointing to `$CREW_CONFIG_DIR/datasets/`.
+- **`INV-16` zero-secret config validation:** Rejects inline tokens, API keys, bearer headers, credential-bearing URLs, UUID tokens, prototype-pollution keys, and mutating tool/HTTP scopes; credentials are only referenced by environment variable name.
+- **Prompt-injection & wire-tag fencing:** Untrusted external advisory text is wrapped in `<untrusted_external_human_data source="...">...</untrusted_external_human_data>`, capped at `<= 8192` UTF-8 bytes, stripped of control/bidi characters, redacted for secrets, and neutralized against nested reserved framing tags (`<untrusted_external_human_data>`, `<crew_memory>`, `<executive_nudge>`) and forged `[CREW-*]` / `[TINFOIL-*]` wire envelopes.
+
+---
+
+## 8. `crew-persona.json` `"tooling"` Auto-Discovery Contract
+
+`crew-persona.json` declares an optional repo-level `"tooling"` block so Crew hosts and automation can discover TinFoil's CLI engine, cross-platform tool/dataset installer, and offline dataset IDs without scanning the repository:
+
+```json
+"tooling": {
+  "engine": "engine/cli.js",
+  "toolInstaller": "scripts/install-tools.js",
+  "datasets": [
+    "cisa-kev-epss",
+    "osv-rustsec",
+    "mitre-cwe-capec",
+    "semgrep-rules",
+    "nuclei-templates"
+  ],
+  "foundryBuiltins": []
+}
+```
+
+- `hooks/ensemble.js` (`validatePersonaDescriptor(..., { fromRegistry: false })`) validates that `engine` and `toolInstaller` are strictly repo-relative, non-traversal POSIX paths (no leading `/`, `..`, `://`, backslashes, drive letters, or `~`), `datasets` is a non-empty array of safe IDs, and `foundryBuiltins` is an array.
+- `scripts/install-all.js` (`registerPersonaPresence()`) strips **both `installerTargets` and `tooling`** before writing `$CREW_CONFIG_DIR/registry/personas/tinfoil.json` (and re-validates under `fromRegistry: true`) to preserve strict Crew Rust `#[serde(deny_unknown_fields)]` compatibility. See [`INSTALL.md`](../INSTALL.md) for registry registration and `scripts/install-tools.js` usage.

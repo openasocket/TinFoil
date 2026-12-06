@@ -4,9 +4,9 @@
 
 ## Quick Install & Package Entry Points
 
-`package.json` exposes two install/sync npm scripts (alongside `npm test`) and two CLI binaries:
-- **Install/Sync Scripts:** `npm run sync` and `npm run install:all` (both execute `node scripts/install-all.js`; alongside `npm test`).
-- **Binaries (`package.json` `bin`):** `tinfoil` (`./engine/cli.js`) and `tinfoil-sync` (`./scripts/install-all.js`).
+`package.json` exposes four install/check npm scripts (alongside `npm test`) and three CLI binaries:
+- **Install/Check Scripts:** `npm run sync`, `npm run install:all` (both execute `node scripts/install-all.js`), `npm run install:tools` (opt-in cross-platform local scanner/dataset installer `node scripts/install-tools.js`), and `npm run check:tools` (`node scripts/install-tools.js --check --datasets --rules-sync`).
+- **Binaries (`package.json` `bin`):** `tinfoil` (`./engine/cli.js`), `tinfoil-sync` (`./scripts/install-all.js`), and `tinfoil-install-tools` (`./scripts/install-tools.js`).
 
 ```bash
 # Preview detected harnesses, CLI shim, and Crew registry paths without touching disk:
@@ -45,7 +45,8 @@ node scripts/install-all.js --harnesses codex --harness opencode
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Overrides Claude Code config, marketplace, cache, and `settings.json` root. |
 | `CODEX_HOME` | `~/.codex` | Overrides OpenAI Codex plugin cache and `config.toml` root. |
 | `CURSOR_CONFIG_DIR` | `~/.cursor` | Overrides Cursor IDE/CLI plugin, skills, agents, rules, and `hooks.json` root. |
-| `CREW_CONFIG_DIR` | `~/.config/crew` | Overrides Crew registry (`registry/personas/tinfoil.json`, `registry/presence.jsonl`) and TinFoil enclave memory root (`memory/agents/tinfoil/memory.json`). |
+| `CREW_CONFIG_DIR` | `~/.config/crew` | Overrides Crew registry (`registry/personas/tinfoil.json`, `registry/presence.jsonl`), TinFoil enclave memory (`memory/agents/tinfoil/memory.json`), and offline datasets/mirrors (`datasets/<id>/`). |
+| `CREW_ENCLAVE` | _(unset)_ | When set to `1`/`true`/`yes`, enforces air-gapped enclave mode across `engine/cli.js`, `engine/datasets.js`, `engine/mcp-advisory.js`, and `scripts/install-tools.js` (refuses remote installs/syncs and remote advisory connectors; verifies local SHA-256 bundles only). |
 | `CREW_ANTIGRAVITY_MODE` | `skills` | Sets Antigravity install mode (`skills` for 1x default vs. `agents` for 4x opt-in) when CLI flags are not passed. |
 | `CREW_GROK_MODE` | _(unset)_ | When set to `skills`, applies the same `agents/` → `agents.disabled/` transformation to the Grok install. |
 
@@ -77,12 +78,49 @@ Each harness is synced with a filtered tree copy (excluding `.DS_Store`, `.githu
 
 Running `node scripts/install-all.js` (non-dry-run) performs atomic §4.5 drop-in registration under `$CREW_CONFIG_DIR` (default `~/.config/crew`):
 
-1. **Validates** `crew-persona.json` with `validatePersonaDescriptor()` and **strips `installerTargets`** before persisting to `$CREW_CONFIG_DIR/registry/personas/tinfoil.json` (`0o600`, parent dir `0o700`) for strict Rust `#[serde(deny_unknown_fields)]` compatibility.
+1. **Validates** `crew-persona.json` with `validatePersonaDescriptor()` — including the optional repo-level `"tooling"` auto-discovery block (`engine`: `engine/cli.js`, `toolInstaller`: `scripts/install-tools.js`, `datasets`: `["cisa-kev-epss", "osv-rustsec", "mitre-cwe-capec", "semgrep-rules", "nuclei-templates"]`, `foundryBuiltins`: `[]`, enforcing strictly repo-relative non-traversal paths via `hooks/ensemble.js`) — and **strips both `installerTargets` and `tooling`** before persisting `$CREW_CONFIG_DIR/registry/personas/tinfoil.json` (`0o600`, parent dir `0o700`) for strict Rust `#[serde(deny_unknown_fields)]` compatibility.
 2. **Appends** a canonical presence event (`persona_installed` or `persona_updated`) to `$CREW_CONFIG_DIR/registry/presence.jsonl` (`0o600`, LF-only, `< 4096` UTF-8 bytes, validated by `checkCrewStoreJson` and `containsUuid` for `RT-GATE-01` & `INV-17` compliance).
-3. The Crew desktop app and `Crew/scripts/install-crew.js` also auto-discover `TinFoil/crew-persona.json` directly when checked out as a sibling repository or inside `$CREW_CONFIG_DIR/personas/`.
+3. The Crew desktop app and `Crew/scripts/install-crew.js` also auto-discover `TinFoil/crew-persona.json` (and its repo-relative `"tooling"` paths) directly when checked out as a sibling repository or inside `$CREW_CONFIG_DIR/personas/`.
+
+## Optional Local Scanner, Dataset & Pinned Rules-Mirror Installer (`scripts/install-tools.js` — macOS / Linux / Windows)
+
+TinFoil **never** silently installs missing scanners or syncs remote datasets during audits (`engine/runner.js` and `engine/datasets.js` report missing tools/datasets under `Not checked:`). When you want to inspect or explicitly install the 20 supported SAST, SCA, secret, IaC, and DAST scanners — or verify/sync offline `$CREW_CONFIG_DIR/datasets/` bundles (`cisa-kev-epss`, `osv-rustsec`, `mitre-cwe-capec`) and pinned local rule mirrors (`semgrep-rules`, `nuclei-templates`) — across **macOS**, **Linux**, or **Windows**, use `scripts/install-tools.js` (strict `shell: false`, zero `curl | sh` or `wget | sh`, scrubbed child environment):
+
+```bash
+# Check installed scanners + local SHA-256 status of offline datasets & pinned rule mirrors (zero mutations):
+node scripts/install-tools.js --check --datasets --rules-sync
+# or: npm run check:tools
+
+# Compact <= 8 KiB machine-readable status / dry-run plan for tools, datasets, and rule mirrors:
+node scripts/install-tools.js --check --datasets --rules-sync --json
+node scripts/install-tools.js --dry-run --datasets --rules-sync --json
+
+# Air-gapped enclave verification (refuses all remote installs/syncs; verifies local SHA-256 bundles only):
+node scripts/install-tools.js --check --datasets --rules-sync --enclave --json
+
+# Sync offline exploit-intel datasets & pinned Semgrep/Nuclei mirrors via `crew datasets sync` (shell: false):
+node scripts/install-tools.js --datasets --rules-sync
+
+# Install all missing scanners for your OS (macOS: brew/uv/pipx/go; Linux: uv/pipx/brew/go/apt/dnf/pacman/snap; Windows: winget/scoop/choco/uv/go):
+node scripts/install-tools.js
+# or: npm run install:tools
+
+# Install only static/SCA/secret/IaC scanners or specific tools:
+node scripts/install-tools.js --category static
+node scripts/install-tools.js --tools semgrep,trivy,gitleaks,nuclei
+
+# Linux user-space only (skip sudo/system package managers):
+node scripts/install-tools.js --no-sudo
+
+# Machine-readable dry-run plan for any OS (darwin | linux | win32):
+node scripts/install-tools.js --dry-run --json --platform win32
+```
+
+- **Offline Dataset & Mirror Layout (`$CREW_CONFIG_DIR/datasets/<id>/`):** When `crew` is on `PATH`, `--datasets` and `--rules-sync` invoke `crew datasets sync` with `shell: false`; when `crew` is absent, the installer emits safe manual-required instructions with zero shell pipes. Under `--enclave` or `CREW_ENCLAVE=1`, any remote sync is refused and local bundles are verified strictly by SHA-256 (`crypto.timingSafeEqual`).
+- **Optional Read-Only Online Advisory Env Vars (`INV-16`):** Outside enclave mode, optional read-only advisory connectors (`engine/mcp-advisory.js`: `github-advisory`, `osv-api`, `nvd-api`) only accept environment variable names (`GITHUB_TOKEN`, `NVD_API_KEY`, `OSV_API_TOKEN`) exported in your local shell or secret manager — inline tokens in config files are hard-rejected, and all remote connectors are hard-blocked under `--enclave` / `CREW_ENCLAVE=1`.
 
 ## RT-GATE-10 Installer Safety Guarantees
 
 - **Zero Symlinks & `O_NOFOLLOW`:** Every target path and ancestor is verified with `assertNoAncestorSymlinks`, `assertNotSymlinkIfExists`, and `assertNoSymlinksInTree`; files are written via `writeAtomicNoFollow` and appended via `appendNoFollow`.
 - **Atomic Staged Directory Swaps:** `copyTreeSafe` copies into a sibling staging directory and swaps atomically with automatic rollback on failure.
-- **Scrubbed Child Environment & No Shell Wraps:** Subprocesses (`git`, `copilot`) run with `shell: false` and strip dangerous env vars (`NODE_OPTIONS`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, `BASH_ENV`, `ENV`, `PROMPT_COMMAND`). On Windows, npm `.cmd` shims are resolved directly to their underlying JS entry point and executed via `process.execPath` — never via `cmd.exe /c`.
+- **Scrubbed Child Environment, Zero Shell Pipes & Chrome/CDP Guardrails:** Subprocesses in `scripts/install-all.js` and `scripts/install-tools.js` (`git`, `copilot`, `crew`, package managers) run with `shell: false` (zero `curl | sh` or `wget | sh`) and strip dangerous env vars (`NODE_OPTIONS`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, `BASH_ENV`, `ENV`, `PROMPT_COMMAND`). On Windows, npm `.cmd` shims are resolved directly to their underlying JS entry point and executed via `process.execPath` — never via `cmd.exe /c`. Any headless Chrome/CDP launch arguments validated across `engine/` and `scripts/` enforce `--use-mock-keychain`, `--password-store=basic`, and loopback CDP binding (`engine/config-validator.js`).
