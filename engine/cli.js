@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 'use strict';
 // TinFoil Deterministic CLI Engine (engine/cli.js).
-// Subcommands: tools, dast-check, dast-attest, ingest, audit, reverify, report.
+// Subcommands: tools, graph, tune, scan, dast-check, dast-attest, datasets, handoff, verify, diff, ingest, audit, reverify, report, waive, memory.
 
+const fs = require('fs');
 const path = require('path');
 const {
   assertDastAuthorized,
   createAttestation,
+  getGitStamp,
   loadAndValidateScopeConfig,
   verifyAttestation,
 } = require('./dast-gate');
@@ -17,9 +19,30 @@ const {
   runScanner,
 } = require('./runner');
 const { ingestFile } = require('./ingest');
+const { readBoundedIngestText } = require('./ingest/common');
 const { correlateFindings, reverifyFindings } = require('./correlate');
 const { emitAllArtifacts } = require('./emit');
+const { MAX_HANDOFF_BYTES, emitCrewHandoffBrief } = require('./emit/crew-handoff');
+const { MAX_VERIFY_REPORT_BYTES, verifyAuditManifest } = require('./emit/manifest');
+const {
+  MAX_DIFF_BYTES,
+  diffAuditSnapshotFiles,
+  normalizeSnapshotInput,
+} = require('./diff');
+const {
+  MAX_SUMMARY_BYTES,
+  isEnclaveMode,
+  loadExploitIntel,
+  queryDatasetSummary,
+} = require('./datasets');
+const { buildPackageReachabilityIndex } = require('./sbom-reach');
 const { buildAttackSurfaceGraph, writeAttackSurfaceArtifacts } = require('./attack-graph');
+const {
+  analyzeRepoForTuning,
+  generateCustomConfigs,
+  loadExistingCustomConfigs,
+  selectApplicableScanners,
+} = require('./tune');
 const {
   inspectMemory,
   pinMemory,
@@ -28,10 +51,136 @@ const {
   resetMemory,
 } = require('./memory');
 const { readPeerContext } = require('../hooks/peer-bridge');
-const { checkCrewStoreJson } = require('../lib/censor');
-const { readJsonObjectBounded, resolveContainedPath } = require('../lib/fs-safe');
+const { checkCrewStoreJson, normalizeRepoRelPath } = require('../lib/censor');
+const {
+  assertNotSymlinkIfExists,
+  isPlainObject,
+  readJsonObjectBounded,
+  resolveContainedPath,
+} = require('../lib/fs-safe');
 
+const MAX_CLI_BRIEF_BYTES = 8192;
 const TEST_RECEIPT_FORMATS = new Set(['junit-xml', 'test-receipt-json', 'jest-json', 'pytest-json']);
+
+function resolveEnclaveFlag(opts, env = process.env) {
+  return Boolean(opts && opts.enclave) || isEnclaveMode(env);
+}
+
+function resolveEffectiveOutDir(opts) {
+  const raw = (opts && opts.outDir) ? String(opts.outDir) : 'security-audit';
+  if (!opts || !opts.localReports) return raw;
+  const clean = raw.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (clean === '.local' || clean.startsWith('.local/')) return clean;
+  // Preserve absolute or traversal paths so resolveContainedPath rejects them fail-closed
+  if (clean.startsWith('/') || /^[A-Za-z]:/.test(clean) || clean.split('/').some((seg) => seg === '..')) {
+    return raw;
+  }
+  return path.posix.join('.local', clean || 'security-audit');
+}
+
+function mergeNotChecked(...lists) {
+  const seen = new Set();
+  const out = [];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function formatCliJsonOutput(data, maxBytes = null) {
+  const pretty = JSON.stringify(data, null, 2) + '\n';
+  if (!maxBytes || Buffer.byteLength(pretty, 'utf8') <= maxBytes) {
+    return pretty;
+  }
+  const compactNl = JSON.stringify(data) + '\n';
+  if (Buffer.byteLength(compactNl, 'utf8') <= maxBytes) {
+    return compactNl;
+  }
+  return JSON.stringify(data);
+}
+
+function buildCompactEmitSummary(emitted, {
+  outDir = 'security-audit',
+  enclave = false,
+  localReports = false,
+  notChecked = [],
+  expiredWaivers = null,
+  transitions = null,
+  maxBytes = MAX_CLI_BRIEF_BYTES,
+} = {}) {
+  const summary = {
+    posture: emitted.posture,
+    counts: emitted.counts,
+    outDir: normalizeRepoRelPath(outDir) || 'security-audit',
+    enclave: Boolean(enclave),
+    localReports: Boolean(localReports),
+    gitStamp: emitted.gitStamp,
+    written: emitted.written,
+    manifestSha256: (emitted.auditManifest && emitted.auditManifest.manifestSha256) || null,
+    crewHandoffSummary: emitted.crewHandoff
+      ? {
+          totalOpen: emitted.crewHandoff.totalOpen,
+          includedCount: emitted.crewHandoff.includedCount,
+          truncatedCount: emitted.crewHandoff.truncatedCount,
+          path: (emitted.written && emitted.written.crewHandoff) || null,
+        }
+      : null,
+    rainmakerResult: emitted.rainmakerResult,
+    notChecked: Array.isArray(notChecked) ? [...notChecked] : [],
+    ...(Array.isArray(expiredWaivers) ? { expiredWaivers: expiredWaivers.slice(0, 20) } : {}),
+    ...(Array.isArray(transitions) ? { transitions: transitions.slice(0, 50) } : {}),
+  };
+
+  const byteLen = (obj) => Buffer.byteLength(JSON.stringify(obj), 'utf8');
+  if (byteLen(summary) <= maxBytes) return summary;
+
+  summary.truncated = true;
+  while (summary.notChecked.length > 0 && byteLen(summary) > maxBytes) {
+    summary.notChecked.pop();
+  }
+  while (Array.isArray(summary.expiredWaivers) && summary.expiredWaivers.length > 0 && byteLen(summary) > maxBytes) {
+    summary.expiredWaivers.pop();
+  }
+  while (Array.isArray(summary.transitions) && summary.transitions.length > 0 && byteLen(summary) > maxBytes) {
+    summary.transitions.pop();
+  }
+  return summary;
+}
+
+function loadOptionalAttackSurface(repoRoot, outDir) {
+  try {
+    const target = resolveContainedPath(repoRoot, path.join(outDir, 'attack-surface.json'), 'attack-surface.json');
+    const st = assertNotSymlinkIfExists(target.absPath, 'attack-surface.json');
+    if (!st || !st.isFile()) return null;
+    return readJsonObjectBounded(target.absPath, 32 * 1024 * 1024, 'attack-surface.json', target.root);
+  } catch {
+    return null;
+  }
+}
+
+function loadHandoffSnapshot(filePath, stopDir = null) {
+  const raw = readBoundedIngestText(filePath, 'handoff input', stopDir);
+  let gitStamp = null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (isPlainObject(parsed) && typeof parsed.auditCommit === 'string') {
+      gitStamp = {
+        gitCommit: parsed.auditCommit,
+        gitTree: typeof parsed.auditTree === 'string' ? parsed.auditTree : '0'.repeat(40),
+        gitDirty: Boolean(parsed.auditDirty),
+      };
+    }
+  } catch { /* normalizeSnapshotInput below handles parse/validation errors */ }
+  const findings = normalizeSnapshotInput(raw, 'handoff input');
+  return { findings, gitStamp };
+}
 
 function hasReverifyEvidence(ingestedList = []) {
   for (const parsed of ingestedList) {
@@ -81,6 +230,9 @@ function parseArgs(argv = []) {
     codeqlDb: null,
     timeoutMs: 120000,
     ingest: false,
+    tune: false,
+    noTune: false,
+    allScanners: false,
     format: '',
     target: '',
     scope: null,
@@ -103,6 +255,18 @@ function parseArgs(argv = []) {
     findingId: '',
     reason: '',
     expires: '',
+    // datasets, diff, enclave & local-reports options
+    dataset: '',
+    cve: '',
+    cwe: '',
+    advisory: '',
+    pkg: '',
+    limit: 10,
+    enclave: false,
+    localReports: false,
+    base: '',
+    head: '',
+    failOn: '',
   };
 
   for (let i = 1; i < argv.length; i += 1) {
@@ -117,6 +281,9 @@ function parseArgs(argv = []) {
     else if (a === '--codeql-db' && argv[i + 1]) opts.codeqlDb = argv[++i];
     else if (a === '--timeout' && argv[i + 1]) opts.timeoutMs = Math.min(600000, Math.max(1000, Number(argv[++i]) || 120000));
     else if (a === '--ingest') opts.ingest = true;
+    else if (a === '--tune' || a === '--custom-configs') opts.tune = true;
+    else if (a === '--no-tune') opts.noTune = true;
+    else if (a === '--all-scanners') opts.allScanners = true;
     else if (a === '--format' && argv[i + 1]) opts.format = argv[++i];
     else if (a === '--target' && argv[i + 1]) opts.target = argv[++i];
     else if (a === '--scope' && argv[i + 1]) opts.scope = argv[++i];
@@ -131,6 +298,17 @@ function parseArgs(argv = []) {
     else if (a === '--human-confirmed') opts.humanConfirmed = true;
     else if (a === '--rainmaker') opts.rainmaker = true;
     else if (a === '--json') opts.json = true;
+    else if (a === '--enclave') opts.enclave = true;
+    else if (a === '--local-reports') opts.localReports = true;
+    else if (a === '--dataset' && argv[i + 1]) opts.dataset = argv[++i];
+    else if (a === '--cve' && argv[i + 1]) opts.cve = argv[++i];
+    else if (a === '--cwe' && argv[i + 1]) opts.cwe = argv[++i];
+    else if (a === '--advisory' && argv[i + 1]) opts.advisory = argv[++i];
+    else if ((a === '--pkg' || a === '--package') && argv[i + 1]) opts.pkg = argv[++i];
+    else if (a === '--limit' && argv[i + 1]) opts.limit = Math.min(50, Math.max(1, Number(argv[++i]) || 10));
+    else if (a === '--base' && argv[i + 1]) opts.base = argv[++i];
+    else if (a === '--head' && argv[i + 1]) opts.head = argv[++i];
+    else if (a === '--fail-on' && argv[i + 1]) opts.failOn = argv[++i];
     else if (a === '--key' && argv[i + 1]) opts.key = argv[++i];
     else if (a === '--value' && argv[i + 1]) opts.value = argv[++i];
     else if (a === '--confirm') opts.confirm = true;
@@ -147,13 +325,20 @@ function usage() {
     'Usage: node engine/cli.js <command> [options]  (or: tinfoil <command> [options])',
     '',
     'Commands:',
-    '  tools         Detect installed SAST/SCA/DAST scanners on PATH (never auto-installs)',
+    '  tools         Detect installed SAST/SCA/DAST scanners on PATH & evaluate repo applicability (never auto-installs)',
     '  graph         Build multi-source code-flow & attack-surface execution graph (alias: surface)',
-    '  scan          Run installed SAST/SCA/DAST scanner(s) safely via runner.js (--scanner <id|static> [--ingest])',
+    '  tune          Synthesize source-aware custom scanner configs & defensive modules into <out>/custom-configs/ (alias: configs)',
+    '  scan          Run applicable installed scanner(s) with source-aware custom configs by default (--scanner <id|static|dast|auto> [--all-scanners] [--no-tune] [--enclave] [--local-reports] [--ingest])',
     '  dast-check    Verify DAST target scope & cryptographic attestation (--target <url>)',
     '  dast-attest   Issue immutable DAST Authorization Attestation (human terminal only, --human-confirmed)',
-    '  ingest        Ingest SARIF / webapp scanner reports, correlate with graph & Crew peers, emit artifacts',
-    '  reverify      Update existing findings.json with targeted post-fix scan/test receipts',
+    '  datasets      Inspect or query offline exploit-intel datasets & mirrors (status|query [--dataset <id>] [--cve <id>] [--cwe <id>] [--enclave] [--json])',
+    '  handoff       Emit compact <= 8 KiB sanitized Crew handoff brief (--in <findings.json|sarif> --target edgelord|neckbeard|all [--out <dir>] [--json])',
+    '  verify        Verify tamper-evident SHA-256 audit-manifest.json digests ([--out <dir>] [--local-reports] [--json]; exit 0 ok, 2 fail)',
+    '  diff          Compare two findings.json/SARIF snapshots for regressions (--base <path> --head <path> [--fail-on critical|high|medium|kev] [--json]; exit 0 pass, 3 fail)',
+    '  ingest        Ingest SARIF / webapp scanner reports, correlate with graph, datasets, SBOM reachability & Crew peers, emit artifacts ([--enclave] [--local-reports])',
+    '  audit         Alias for ingest/full correlation & artifact emission ([--enclave] [--local-reports])',
+    '  report        Alias for ingest/report emission ([--enclave] [--local-reports])',
+    '  reverify      Update existing findings.json with targeted post-fix scan/test receipts ([--enclave] [--local-reports])',
     '  waive         Record a time-bounded, censored waiver on an existing finding (--id --reason --expires)',
     '  memory        Manage TinFoil private enclave memory (inspect|pin|edit|forget|reset)',
     '  help          Show this usage text',
@@ -169,7 +354,28 @@ async function runCli(argv = process.argv.slice(2)) {
 
   if (opts.cmd === 'tools' || opts.cmd === 'doctor' || opts.cmd === 'inventory') {
     const res = detectInstalledScanners(process.env);
-    return { exitCode: 0, data: { ...res, notChecked: formatNotChecked(res.missing) } };
+    let applicability = null;
+    try {
+      const profile = analyzeRepoForTuning(opts.repo, { skipRustyGraphify: opts.skipRustyGraphify });
+      applicability = selectApplicableScanners(profile, {
+        targetUrl: opts.target || null,
+        codeqlDb: opts.codeqlDb,
+        dockerfile: opts.dockerfile,
+        includeDast: Boolean(opts.target) || profile.routes.length > 0 || profile.frameworks.length > 0 || profile.openapiSpecs.length > 0,
+      });
+    } catch { /* non-repo cwd fallback */ }
+    return {
+      exitCode: 0,
+      data: {
+        ...res,
+        notChecked: formatNotChecked(res.missing),
+        ...(applicability ? {
+          smartSelectionDefault: true,
+          applicableScanners: applicability.applicable,
+          skippedNotApplicable: applicability.skippedNotApplicable,
+        } : {}),
+      },
+    };
   }
 
   if (opts.cmd === 'graph' || opts.cmd === 'surface') {
@@ -187,6 +393,34 @@ async function runCli(argv = process.argv.slice(2)) {
         stats: res.surface.stats,
         dastTargets: res.surface.dastTargets,
         topAttackPaths: res.surface.attackPaths.slice(0, 20),
+      },
+    };
+  }
+
+  if (opts.cmd === 'tune' || opts.cmd === 'configs') {
+    const res = generateCustomConfigs({
+      repoRoot: opts.repo,
+      outDir: opts.outDir,
+      tools: opts.scanners,
+      allScanners: opts.allScanners,
+      targetUrl: opts.target || null,
+      codeqlDb: opts.codeqlDb,
+      dockerfile: opts.dockerfile,
+      skipRustyGraphify: opts.skipRustyGraphify,
+    });
+    return {
+      exitCode: 0,
+      data: {
+        written: {
+          manifest: res.manifestRel,
+          readme: res.readmeRel,
+          copies: res.manifest.configs.map((c) => c.relPath),
+        },
+        profile: res.manifest.profile,
+        smartSelection: !opts.allScanners && opts.scanners.length === 0,
+        ...(res.applicability ? { skippedNotApplicable: res.applicability.skippedNotApplicable } : {}),
+        configsCount: res.manifest.configs.length,
+        configs: res.manifest.configs,
       },
     };
   }
@@ -226,7 +460,166 @@ async function runCli(argv = process.argv.slice(2)) {
     }
   }
 
+  if (opts.cmd === 'datasets' || opts.cmd === 'dataset') {
+    const action = (opts.subAction || '').toLowerCase();
+    if (action && action !== 'status' && action !== 'query' && action !== 'list') {
+      return { exitCode: 2, error: `Unknown datasets action: ${action} (expected status|query)` };
+    }
+    const enclave = resolveEnclaveFlag(opts, process.env);
+    try {
+      const hasQueryFilter = Boolean(opts.dataset || opts.cve || opts.cwe || opts.advisory || opts.pkg);
+      const summary = (action === 'status' && !hasQueryFilter)
+        ? queryDatasetSummary({
+            env: process.env,
+            enclave,
+            maxBytes: MAX_SUMMARY_BYTES,
+          })
+        : queryDatasetSummary({
+            dataset: opts.dataset || null,
+            cve: opts.cve || null,
+            cwe: opts.cwe || null,
+            advisory: opts.advisory || null,
+            pkg: opts.pkg || null,
+            limit: opts.limit,
+            env: process.env,
+            enclave,
+            maxBytes: MAX_SUMMARY_BYTES,
+          });
+      return {
+        exitCode: summary.ok ? 0 : 2,
+        data: summary,
+        maxStdoutBytes: MAX_SUMMARY_BYTES,
+      };
+    } catch (err) {
+      return {
+        exitCode: err.exitCode || 2,
+        error: err.message,
+      };
+    }
+  }
+
+  if (opts.cmd === 'handoff') {
+    const effectiveOutDir = resolveEffectiveOutDir(opts);
+    const safeOutRel = normalizeRepoRelPath(effectiveOutDir) || 'security-audit';
+    try {
+      const findings = [];
+      let gitStamp = null;
+
+      if (opts.inputs.length > 0) {
+        for (const file of opts.inputs) {
+          const abs = path.isAbsolute(file) ? file : path.resolve(opts.repo, file);
+          const loaded = loadHandoffSnapshot(abs);
+          findings.push(...loaded.findings);
+          if (!gitStamp && loaded.gitStamp) gitStamp = loaded.gitStamp;
+        }
+      } else {
+        const jsonTarget = resolveContainedPath(opts.repo, path.join(effectiveOutDir, 'findings.json'), 'handoff findings.json');
+        const sarifTarget = resolveContainedPath(opts.repo, path.join(effectiveOutDir, 'findings.sarif'), 'handoff findings.sarif');
+        const jsonStat = assertNotSymlinkIfExists(jsonTarget.absPath, 'handoff findings.json');
+        const sarifStat = (!jsonStat) ? assertNotSymlinkIfExists(sarifTarget.absPath, 'handoff findings.sarif') : null;
+        if (jsonStat && jsonStat.isFile()) {
+          const loaded = loadHandoffSnapshot(jsonTarget.absPath, jsonTarget.root);
+          findings.push(...loaded.findings);
+          gitStamp = loaded.gitStamp;
+        } else if (sarifStat && sarifStat.isFile()) {
+          const loaded = loadHandoffSnapshot(sarifTarget.absPath, sarifTarget.root);
+          findings.push(...loaded.findings);
+          gitStamp = loaded.gitStamp;
+        } else {
+          return {
+            exitCode: 2,
+            error: `handoff requires --in <findings.json|findings.sarif> or existing findings in ${safeOutRel}/`,
+          };
+        }
+      }
+
+      if (!gitStamp) {
+        gitStamp = getGitStamp(opts.repo);
+      }
+      const attackSurface = opts.noGraph ? null : loadOptionalAttackSurface(opts.repo, effectiveOutDir);
+      const brief = emitCrewHandoffBrief({
+        findings,
+        attackSurface,
+        gitStamp,
+        sarifRel: `${safeOutRel}/findings.sarif`,
+        reportHtmlRel: `${safeOutRel}/security-report.html`,
+        target: opts.target || 'all',
+        maxBytes: MAX_HANDOFF_BYTES,
+      });
+      return {
+        exitCode: 0,
+        data: brief,
+        maxStdoutBytes: MAX_HANDOFF_BYTES,
+      };
+    } catch (err) {
+      return {
+        exitCode: err.exitCode || 2,
+        error: err.message,
+      };
+    }
+  }
+
+  if (opts.cmd === 'verify') {
+    const effectiveOutDir = resolveEffectiveOutDir(opts);
+    try {
+      const report = verifyAuditManifest({
+        repoRoot: opts.repo,
+        outDir: effectiveOutDir,
+        maxBytes: MAX_VERIFY_REPORT_BYTES,
+      });
+      return {
+        exitCode: report.ok ? 0 : 2,
+        data: report,
+        maxStdoutBytes: MAX_VERIFY_REPORT_BYTES,
+      };
+    } catch (err) {
+      return {
+        exitCode: err.exitCode || 2,
+        error: err.message,
+      };
+    }
+  }
+
+  if (opts.cmd === 'diff') {
+    if (!opts.base || !opts.head) {
+      return {
+        exitCode: 2,
+        error: 'diff requires --base <findings.json|findings.sarif> and --head <findings.json|findings.sarif>',
+      };
+    }
+    try {
+      const basePath = path.isAbsolute(opts.base) ? opts.base : path.resolve(opts.repo, opts.base);
+      const headPath = path.isAbsolute(opts.head) ? opts.head : path.resolve(opts.repo, opts.head);
+      const report = diffAuditSnapshotFiles({
+        basePath,
+        headPath,
+        failOn: opts.failOn || null,
+        maxBytes: MAX_DIFF_BYTES,
+      });
+      return {
+        exitCode: report.exitCode,
+        data: report,
+        maxStdoutBytes: MAX_DIFF_BYTES,
+      };
+    } catch (err) {
+      return {
+        exitCode: err.exitCode || 2,
+        error: err.message,
+      };
+    }
+  }
+
   if (opts.cmd === 'ingest' || opts.cmd === 'audit' || opts.cmd === 'report') {
+    const enclave = resolveEnclaveFlag(opts, process.env);
+    const effectiveOutDir = resolveEffectiveOutDir(opts);
+
+    let datasetIntel;
+    try {
+      datasetIntel = loadExploitIntel(process.env, { enclave });
+    } catch (err) {
+      return { exitCode: err.exitCode || 2, error: err.message };
+    }
+
     const rawFindings = [];
     const scannersRun = new Set();
     for (const file of opts.inputs) {
@@ -244,31 +637,55 @@ async function runCli(argv = process.argv.slice(2)) {
           maxPaths: opts.maxPaths,
           skipRustyGraphify: opts.skipRustyGraphify,
         });
+    const packageReachability = buildPackageReachabilityIndex(opts.repo, attackSurface);
     const correlated = correlateFindings(rawFindings, {
       neckbeard: peer.neckbeard,
       edgelord: peer.edgelord,
       vibesRiskByFile: peer.vibesRiskByFile,
       attackSurface,
+      datasetIntel,
+      packageReachability,
     });
 
     const detected = detectInstalledScanners(process.env);
-    const notChecked = formatNotChecked(detected.missing);
+    const notChecked = mergeNotChecked(formatNotChecked(detected.missing), datasetIntel.notChecked);
 
-    const dastAttestation = loadExistingDastAttestation(opts.repo, opts.outDir, opts.attestation, opts.scope);
+    const dastAttestation = loadExistingDastAttestation(opts.repo, effectiveOutDir, opts.attestation, opts.scope);
+    const customConfigs = opts.tune
+      ? generateCustomConfigs({
+          repoRoot: opts.repo,
+          outDir: effectiveOutDir,
+          attackSurface,
+          tools: opts.scanners,
+          skipRustyGraphify: opts.skipRustyGraphify,
+        }).manifest
+      : loadExistingCustomConfigs(opts.repo, effectiveOutDir);
     const emitted = emitAllArtifacts({
       repoRoot: opts.repo,
-      outDir: opts.outDir,
+      outDir: effectiveOutDir,
       findings: correlated.findings,
       scannersRun: [...scannersRun],
       notChecked,
       neckbeard: peer.neckbeard,
       attackSurface,
       dastAttestation,
+      customConfigs,
+      datasetProvenance: datasetIntel.provenance,
       persona: opts.persona,
       appendRainmaker: opts.rainmaker,
     });
 
-    return { exitCode: 0, data: { ...emitted, expiredWaivers: correlated.expiredWaivers } };
+    return {
+      exitCode: 0,
+      data: buildCompactEmitSummary(emitted, {
+        outDir: effectiveOutDir,
+        enclave,
+        localReports: opts.localReports,
+        notChecked,
+        expiredWaivers: correlated.expiredWaivers,
+      }),
+      maxStdoutBytes: MAX_CLI_BRIEF_BYTES,
+    };
   }
 
   if (opts.cmd === 'reverify') {
@@ -279,7 +696,17 @@ async function runCli(argv = process.argv.slice(2)) {
       };
     }
 
-    const priorTarget = resolveContainedPath(opts.repo, path.join(opts.outDir, 'findings.json'), 'prior findings.json');
+    const enclave = resolveEnclaveFlag(opts, process.env);
+    const effectiveOutDir = resolveEffectiveOutDir(opts);
+
+    let datasetIntel;
+    try {
+      datasetIntel = loadExploitIntel(process.env, { enclave });
+    } catch (err) {
+      return { exitCode: err.exitCode || 2, error: err.message };
+    }
+
+    const priorTarget = resolveContainedPath(opts.repo, path.join(effectiveOutDir, 'findings.json'), 'prior findings.json');
     const priorDoc = readJsonObjectBounded(priorTarget.absPath, 32 * 1024 * 1024, 'prior findings.json', priorTarget.root);
 
     const freshRaw = [];
@@ -305,10 +732,13 @@ async function runCli(argv = process.argv.slice(2)) {
           maxPaths: opts.maxPaths,
           skipRustyGraphify: opts.skipRustyGraphify,
         });
+    const packageReachability = buildPackageReachabilityIndex(opts.repo, attackSurface);
     const correlatedFresh = correlateFindings(freshRaw, {
       neckbeard: peer.neckbeard,
       vibesRiskByFile: peer.vibesRiskByFile,
       attackSurface,
+      datasetIntel,
+      packageReachability,
     });
 
     const rev = reverifyFindings(priorDoc.findings || [], {
@@ -318,34 +748,104 @@ async function runCli(argv = process.argv.slice(2)) {
       hasEvidence,
     });
 
-    const dastAttestation = loadExistingDastAttestation(opts.repo, opts.outDir, opts.attestation, opts.scope);
+    const notChecked = mergeNotChecked(priorDoc.notChecked || [], datasetIntel.notChecked);
+    const dastAttestation = loadExistingDastAttestation(opts.repo, effectiveOutDir, opts.attestation, opts.scope);
+    const customConfigs = loadExistingCustomConfigs(opts.repo, effectiveOutDir);
     const emitted = emitAllArtifacts({
       repoRoot: opts.repo,
-      outDir: opts.outDir,
+      outDir: effectiveOutDir,
       findings: rev.findings,
       scannersRun: [...scannersRun],
-      notChecked: priorDoc.notChecked || [],
+      notChecked,
       neckbeard: peer.neckbeard,
       attackSurface,
       dastAttestation,
+      customConfigs,
+      datasetProvenance: datasetIntel.provenance,
       persona: opts.persona,
       appendRainmaker: opts.rainmaker,
     });
 
-    return { exitCode: 0, data: { ...emitted, transitions: rev.transitions } };
+    return {
+      exitCode: 0,
+      data: buildCompactEmitSummary(emitted, {
+        outDir: effectiveOutDir,
+        enclave,
+        localReports: opts.localReports,
+        notChecked,
+        transitions: rev.transitions,
+      }),
+      maxStdoutBytes: MAX_CLI_BRIEF_BYTES,
+    };
   }
 
   if (opts.cmd === 'scan' || opts.cmd === 'run') {
+    const enclave = resolveEnclaveFlag(opts, process.env);
+    const effectiveOutDir = resolveEffectiveOutDir(opts);
+
+    let datasetIntel;
+    try {
+      datasetIntel = loadExploitIntel(process.env, { enclave });
+    } catch (err) {
+      return { exitCode: err.exitCode || 2, error: err.message };
+    }
+
     const detected = detectInstalledScanners(process.env);
-    let requested = opts.scanners.slice();
-    if (requested.length === 0 || requested.includes('auto') || requested.includes('static')) {
-      requested = Object.keys(detected.available).filter((id) => !SCANNER_CATALOG[id].requiresDastGate);
+    const rawRequested = opts.scanners.slice();
+    const isAutoMode = rawRequested.length === 0
+      || rawRequested.includes('auto')
+      || rawRequested.includes('static')
+      || rawRequested.includes('dast');
+
+    let requested = rawRequested.slice();
+    let skippedNotApplicable = [];
+    let notApplicableDisclosures = [];
+    let scanProfile = null;
+
+    if (isAutoMode) {
+      const wantStatic = rawRequested.length === 0 || rawRequested.includes('auto') || rawRequested.includes('static');
+      const wantDast = rawRequested.includes('dast') || ((rawRequested.length === 0 || rawRequested.includes('auto')) && Boolean(opts.target));
+      const pool = Object.keys(detected.available).filter((id) => {
+        const isDast = Boolean(SCANNER_CATALOG[id].requiresDastGate);
+        return (isDast && wantDast) || (!isDast && wantStatic);
+      });
+
+      if (opts.allScanners) {
+        requested = pool;
+      } else {
+        // Smart applicability selection is the DEFAULT: only run tools that apply to this repo/target
+        scanProfile = analyzeRepoForTuning(opts.repo, { skipRustyGraphify: opts.skipRustyGraphify });
+        const sel = selectApplicableScanners(scanProfile, {
+          candidates: pool,
+          targetUrl: opts.target || null,
+          codeqlDb: opts.codeqlDb,
+          dockerfile: opts.dockerfile,
+          includeDast: wantDast,
+        });
+        requested = sel.applicableIds;
+        skippedNotApplicable = sel.skippedNotApplicable;
+        notApplicableDisclosures = sel.notApplicableDisclosures;
+      }
     }
 
     const rawDir = resolveContainedPath(opts.repo, '.security-audit/raw', 'Tier 2 raw directory');
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
     const runs = [];
     const producedInputs = [];
+    // Auto-tuning is ON BY DEFAULT in `tinfoil scan` (disable with `--no-tune`)
+    const shouldTune = !opts.noTune;
+    const tuned = shouldTune && requested.length > 0
+      ? generateCustomConfigs({
+          repoRoot: opts.repo,
+          outDir: effectiveOutDir,
+          tools: requested,
+          allScanners: opts.allScanners,
+          targetUrl: opts.target || null,
+          codeqlDb: opts.codeqlDb,
+          dockerfile: opts.dockerfile,
+          skipRustyGraphify: opts.skipRustyGraphify,
+        })
+      : null;
 
     for (const toolId of requested) {
       const spec = SCANNER_CATALOG[toolId];
@@ -356,6 +856,11 @@ async function runCli(argv = process.argv.slice(2)) {
         ? 'jsonl'
         : (spec.format === 'sarif' ? 'sarif' : (spec.format === 'schemathesis' ? 'xml' : 'json'));
       const outTarget = resolveContainedPath(rawDir.absPath, `${toolId}-${ts}.${ext}`, `${toolId} raw output`);
+      const tunedOpts = (tuned && tuned.runnerOptionsByTool && tuned.runnerOptionsByTool[toolId]) || {};
+      // Explicit user --templates/--wordlist/--dockerfile take precedence over auto-generated defaults
+      const effectiveTemplates = opts.templates.length > 0
+        ? opts.templates
+        : (Array.isArray(tunedOpts.templates) ? tunedOpts.templates : []);
 
       try {
         const res = await runScanner({
@@ -365,11 +870,15 @@ async function runCli(argv = process.argv.slice(2)) {
           outFile: outTarget.absPath,
           scopePath: opts.scope,
           attestationPath: opts.attestation,
+          enclave,
+          offline: enclave,
           timeoutMs: opts.timeoutMs,
           scannerOptions: {
-            templates: opts.templates,
-            wordlist: opts.wordlist,
-            dockerfile: opts.dockerfile,
+            ...tunedOpts,
+            templates: effectiveTemplates,
+            wordlist: opts.wordlist || tunedOpts.wordlist || null,
+            dockerfile: opts.dockerfile || tunedOpts.dockerfile || null,
+            dockerfiles: opts.dockerfile ? [opts.dockerfile] : (tunedOpts.dockerfiles || null),
             codeqlDb: opts.codeqlDb,
           },
         });
@@ -396,6 +905,12 @@ async function runCli(argv = process.argv.slice(2)) {
       }
     }
 
+    const allNotChecked = mergeNotChecked(
+      formatNotChecked(detected.missing),
+      notApplicableDisclosures,
+      datasetIntel.notChecked
+    );
+
     let emitted = null;
     if (opts.ingest) {
       const rawFindings = [];
@@ -413,32 +928,52 @@ async function runCli(argv = process.argv.slice(2)) {
             maxPaths: opts.maxPaths,
             skipRustyGraphify: opts.skipRustyGraphify,
           });
+      const packageReachability = buildPackageReachabilityIndex(opts.repo, attackSurface);
       const correlated = correlateFindings(rawFindings, {
         neckbeard: peer.neckbeard,
         edgelord: peer.edgelord,
         vibesRiskByFile: peer.vibesRiskByFile,
         attackSurface,
+        datasetIntel,
+        packageReachability,
       });
-      const dastAttestation = loadExistingDastAttestation(opts.repo, opts.outDir, opts.attestation, opts.scope);
-      emitted = emitAllArtifacts({
+      const dastAttestation = loadExistingDastAttestation(opts.repo, effectiveOutDir, opts.attestation, opts.scope);
+      const customConfigs = tuned ? tuned.manifest : loadExistingCustomConfigs(opts.repo, effectiveOutDir);
+      const rawEmitted = emitAllArtifacts({
         repoRoot: opts.repo,
-        outDir: opts.outDir,
+        outDir: effectiveOutDir,
         findings: correlated.findings,
         scannersRun: [...scannersRun],
-        notChecked: formatNotChecked(detected.missing),
+        notChecked: allNotChecked,
         neckbeard: peer.neckbeard,
         attackSurface,
         dastAttestation,
+        customConfigs,
+        datasetProvenance: datasetIntel.provenance,
         persona: opts.persona,
         appendRainmaker: opts.rainmaker,
+      });
+      emitted = buildCompactEmitSummary(rawEmitted, {
+        outDir: effectiveOutDir,
+        enclave,
+        localReports: opts.localReports,
+        notChecked: allNotChecked,
+        expiredWaivers: correlated.expiredWaivers,
       });
     }
 
     return {
       exitCode: 0,
       data: {
+        smartSelection: isAutoMode && !opts.allScanners,
+        selectedScanners: requested,
+        skippedNotApplicable,
+        enclave,
+        localReports: opts.localReports,
+        outDir: normalizeRepoRelPath(effectiveOutDir) || 'security-audit',
         runs,
-        notChecked: formatNotChecked(detected.missing),
+        notChecked: allNotChecked,
+        ...(tuned ? { customConfigs: { manifest: tuned.manifestRel, readme: tuned.readmeRel, count: tuned.manifest.configs.length } } : {}),
         ...(emitted ? { emitted } : {}),
       },
     };
@@ -486,16 +1021,17 @@ async function runCli(argv = process.argv.slice(2)) {
     if (censorViolation) {
       return {
         exitCode: 2,
-        error: `RT-GATE-01 rejected waiver (${censorViolation.kind} at ${censorViolation.path}): remove URLs, IPs, emails, local paths, or secrets from waiver fields`,
+        error: `RT-GATE-01 rejected waiver (${censorViolation}): remove URLs, IPs, emails, local paths, or secrets from waiver fields`,
       };
     }
 
-    const priorTarget = resolveContainedPath(opts.repo, path.join(opts.outDir, 'findings.json'), 'prior findings.json');
+    const effectiveOutDir = resolveEffectiveOutDir(opts);
+    const priorTarget = resolveContainedPath(opts.repo, path.join(effectiveOutDir, 'findings.json'), 'prior findings.json');
     const priorDoc = readJsonObjectBounded(priorTarget.absPath, 32 * 1024 * 1024, 'prior findings.json', priorTarget.root);
     const findings = Array.isArray(priorDoc.findings) ? priorDoc.findings : [];
     const target = findings.find((f) => f && f.id === opts.findingId);
     if (!target) {
-      return { exitCode: 2, error: `Finding "${opts.findingId}" not found in ${path.posix.join(opts.outDir, 'findings.json')}` };
+      return { exitCode: 2, error: `Finding "${opts.findingId}" not found in ${path.posix.join(effectiveOutDir, 'findings.json')}` };
     }
     target.status = 'waived';
     target.waiver = waiver;
@@ -509,20 +1045,35 @@ async function runCli(argv = process.argv.slice(2)) {
           maxPaths: opts.maxPaths,
           skipRustyGraphify: opts.skipRustyGraphify,
         });
-    const dastAttestation = loadExistingDastAttestation(opts.repo, opts.outDir, opts.attestation, opts.scope);
+    const dastAttestation = loadExistingDastAttestation(opts.repo, effectiveOutDir, opts.attestation, opts.scope);
+    const customConfigs = loadExistingCustomConfigs(opts.repo, effectiveOutDir);
     const emitted = emitAllArtifacts({
       repoRoot: opts.repo,
-      outDir: opts.outDir,
+      outDir: effectiveOutDir,
       findings,
       scannersRun: Array.isArray(priorDoc.scannersRun) ? priorDoc.scannersRun : [],
       notChecked: Array.isArray(priorDoc.notChecked) ? priorDoc.notChecked : [],
       neckbeard: peer.neckbeard,
       attackSurface,
       dastAttestation,
+      customConfigs,
       persona: opts.persona,
       appendRainmaker: opts.rainmaker,
     });
-    return { exitCode: 0, data: { waived: opts.findingId, waiver, emitted } };
+    return {
+      exitCode: 0,
+      data: {
+        waived: opts.findingId,
+        waiver,
+        emitted: buildCompactEmitSummary(emitted, {
+          outDir: effectiveOutDir,
+          enclave: resolveEnclaveFlag(opts, process.env),
+          localReports: opts.localReports,
+          notChecked: Array.isArray(priorDoc.notChecked) ? priorDoc.notChecked : [],
+        }),
+      },
+      maxStdoutBytes: MAX_CLI_BRIEF_BYTES,
+    };
   }
 
   return { exitCode: 1, error: `Unknown command: ${opts.cmd}` };
@@ -537,7 +1088,7 @@ if (require.main === module) {
         if (res.approvalPrompt) process.stderr.write(res.approvalPrompt + '\n\n');
         process.stderr.write(`Error: ${res.error}\n`);
       } else if (res.data) {
-        process.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
+        process.stdout.write(formatCliJsonOutput(res.data, res.maxStdoutBytes || null));
       }
       process.exitCode = res.exitCode || 0;
     })
@@ -547,4 +1098,12 @@ if (require.main === module) {
     });
 }
 
-module.exports = { parseArgs, runCli, usage, loadExistingDastAttestation, hasReverifyEvidence };
+module.exports = {
+  parseArgs,
+  runCli,
+  usage,
+  loadExistingDastAttestation,
+  hasReverifyEvidence,
+  resolveEffectiveOutDir,
+  formatCliJsonOutput,
+};
