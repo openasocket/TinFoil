@@ -55,6 +55,7 @@ function emitNeckbeardHandoffMarkdown({
   gitStamp = {},
   sarifRel = 'security-audit/findings.sarif',
   notChecked = [],
+  customConfigs = null,
 }) {
   const openFindings = findings.filter((f) => f.status === 'open' || f.status === 'in-remediation');
   const mustFix = openFindings.filter((f) => f.severity === 'critical' || f.severity === 'high');
@@ -85,6 +86,10 @@ function emitNeckbeardHandoffMarkdown({
 
   lines.push('## Coverage & Verification Loop', '');
   lines.push(`- **Not checked:** ${notChecked.length ? notChecked.join('; ') : 'None'}`);
+  const customList = (customConfigs && Array.isArray(customConfigs.configs)) ? customConfigs.configs : [];
+  if (customList.length > 0) {
+    lines.push(`- **Custom scanner configs & modules (${customList.length}):** Copies saved in \`${customConfigs.outDir || 'security-audit/custom-configs'}\` (see \`${customConfigs.readmeRel || 'security-audit/custom-configs/README.md'}\`): ${customList.slice(0, 8).map((c) => `\`${c.relPath}\``).join(', ')}${customList.length > 8 ? ` (+${customList.length - 8} more)` : ''}`);
+  }
   lines.push('- **Close-the-loop:** After applying minimal root fixes + hostile tests, run `/neckbeard-rerun security-audit/remediation-handoff.md` followed by `/tinfoil-reverify` to mark findings `verified-fixed`.');
   lines.push('');
 

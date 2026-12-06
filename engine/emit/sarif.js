@@ -25,6 +25,7 @@ function emitSarifDocument({
   toolVersion = '0.1.4',
   gitStamp = {},
   dastAttestation = null,
+  customConfigs = null,
   notChecked = [],
   scannersRun = [],
 }) {
@@ -140,6 +141,14 @@ function emitSarifDocument({
       scopeConfigSha256: dastAttestation.scopeConfigSha256,
       attestationSha256: dastAttestation.attestationSha256,
     };
+  }
+  if (customConfigs && Array.isArray(customConfigs.configs) && customConfigs.configs.length > 0) {
+    invocationProps.customConfigs = customConfigs.configs.map((c) => ({
+      toolId: sanitizeText(c.toolId, 48),
+      kind: sanitizeText(c.kind, 32),
+      relPath: sanitizeText(c.relPath, 160),
+      sha256: sanitizeText(c.sha256, 64),
+    }));
   }
 
   return {

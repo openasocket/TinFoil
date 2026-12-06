@@ -7,15 +7,24 @@ const { escapeHtml, redactEvidence, sanitizeText } = require('../../lib/censor')
 const { summarizeCounts } = require('../correlate');
 
 const SEAL_SVG_PATH = path.resolve(__dirname, '..', '..', 'assets', 'seal.svg');
+const SEAL_PETRA_SVG_PATH = path.resolve(__dirname, '..', '..', 'assets', 'seal-petra.svg');
 
 function loadSealSvgSafe(svgPath = SEAL_SVG_PATH) {
   try {
-    const svg = readRegularFileBounded(svgPath, 64 * 1024, 'seal.svg');
+    const svg = readRegularFileBounded(svgPath, 64 * 1024, path.basename(String(svgPath || 'seal.svg')));
     if (/<script\b|<foreignObject\b|\bon[a-z]+\s*=|javascript:/i.test(svg)) return '';
     return svg.trim();
   } catch {
     return '';
   }
+}
+
+function loadPersonaSealSvg(persona = 'pete') {
+  if (persona === 'petra') {
+    const petraSvg = loadSealSvgSafe(SEAL_PETRA_SVG_PATH);
+    if (petraSvg) return petraSvg;
+  }
+  return loadSealSvgSafe(SEAL_SVG_PATH);
 }
 
 function severityColor(sev) {
@@ -34,11 +43,12 @@ function emitSecurityReportHtml({
   scannersRun = [],
   notChecked = [],
   dastAttestation = null,
+  customConfigs = null,
   persona = 'pete',
 }) {
   const { counts, posture } = summarizeCounts(findings);
   const personaLabel = persona === 'petra' ? 'Paranoid Petra' : 'Paranoid Pete';
-  const sealSvg = loadSealSvgSafe();
+  const sealSvg = loadPersonaSealSvg(persona);
   const postureColor = posture === 'pass' ? '#22c55e' : (posture === 'warn' ? '#f59e0b' : '#ef4444');
 
   const rowsHtml = findings.map((f) => {
@@ -79,6 +89,26 @@ function emitSecurityReportHtml({
       </section>`
     : '<section class="card"><p><strong>DAST Scope:</strong> Loopback-only / No remote DAST attestation required for this run.</p></section>';
 
+  const customList = (customConfigs && Array.isArray(customConfigs.configs)) ? customConfigs.configs : [];
+  const customHtml = customList.length > 0
+    ? `<section class="card tuned">
+        <h2>Custom Scan Configurations &amp; Defensive Modules (${customList.length})</h2>
+        <p class="sub">TinFoil tailored scanner configurations and custom defensive rule/check modules from read-only source &amp; attack-surface analysis. Full user copies are saved under <code>${escapeHtml(sanitizeText(customConfigs.outDir || 'security-audit/custom-configs', 120))}</code> (guide: <code>${escapeHtml(sanitizeText(customConfigs.readmeRel || 'security-audit/custom-configs/README.md', 140))}</code>).</p>
+        <table>
+          <thead><tr><th>Tool</th><th>Kind</th><th>Copy Path</th><th>Rationale</th><th>SHA-256</th></tr></thead>
+          <tbody>
+            ${customList.map((c) => `<tr>
+              <td><code>${escapeHtml(sanitizeText(c.toolId || '', 48))}</code></td>
+              <td><span class="badge" style="border-color:var(--cyan);color:var(--cyan)">${escapeHtml(sanitizeText(c.kind || 'config', 32).toUpperCase())}</span></td>
+              <td><code>${escapeHtml(sanitizeText(c.relPath || '', 160))}</code></td>
+              <td>${escapeHtml(sanitizeText(redactEvidence(c.rationale || '').text, 240))}</td>
+              <td><code>${escapeHtml(String(c.sha256 || '').slice(0, 12))}</code></td>
+            </tr>`).join('\n')}
+          </tbody>
+        </table>
+      </section>`
+    : '';
+
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -91,8 +121,8 @@ function emitSecurityReportHtml({
   body { margin:0; padding:32px; background:var(--bg); color:var(--text); font-family:ui-sans-serif,system-ui,-apple-system,sans-serif; line-height:1.5; }
   code { font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace; font-size:0.9em; color:var(--cyan); }
   header { display:flex; align-items:center; justify-content:space-between; gap:24px; border-bottom:1px solid var(--border); padding-bottom:20px; margin-bottom:24px; }
-  .seal { width:96px; height:96px; flex-shrink:0; }
-  .seal svg { width:96px; height:96px; }
+  .seal { width:124px; height:124px; flex-shrink:0; }
+  .seal svg { width:124px; height:124px; display:block; }
   h1 { margin:0 0 6px 0; font-size:1.8rem; letter-spacing:0.02em; }
   h2 { margin:0 0 12px 0; font-size:1.1rem; color:var(--cyan); text-transform:uppercase; letter-spacing:0.06em; }
   .meta { color:var(--muted); font-size:0.9rem; }
@@ -102,6 +132,7 @@ function emitSecurityReportHtml({
   .kpi .val { font-size:1.6rem; font-weight:700; margin-top:4px; }
   .card { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:18px; margin-bottom:20px; }
   .att { border-color:rgba(34,197,94,0.45); }
+  .tuned { border-color:rgba(34,211,238,0.45); }
   table { width:100%; border-collapse:collapse; font-size:0.88rem; }
   th, td { text-align:left; padding:10px 8px; border-bottom:1px solid var(--border); vertical-align:top; }
   th { color:var(--muted); font-size:0.76rem; text-transform:uppercase; letter-spacing:0.05em; }
@@ -131,6 +162,7 @@ function emitSecurityReportHtml({
 </section>
 
 ${attHtml}
+${customHtml}
 
 <section class="card">
   <h2>Correlated Findings (${findings.length})</h2>
@@ -167,6 +199,7 @@ function emitSecurityReportPdfBuffer({
   scannersRun = [],
   notChecked = [],
   dastAttestation = null,
+  customConfigs = null,
   persona = 'pete',
 }) {
   const { counts, posture } = summarizeCounts(findings);
@@ -201,6 +234,17 @@ function emitSecurityReportPdfBuffer({
     }
   }
   textLines.push('----------------------------------------------------------------------------------------------------');
+  const customList = (customConfigs && Array.isArray(customConfigs.configs)) ? customConfigs.configs : [];
+  if (customList.length > 0) {
+    textLines.push(`Custom Scan Configs & Modules (${customList.length} copies in ${customConfigs.outDir || 'security-audit/custom-configs'}):`);
+    for (const c of customList.slice(0, 12)) {
+      textLines.push(`  - [${c.toolId}/${c.kind}] ${c.relPath} (sha256:${String(c.sha256 || '').slice(0, 10)})`);
+    }
+    if (customList.length > 12) {
+      textLines.push(`  ... plus ${customList.length - 12} more; see ${customConfigs.readmeRel || 'security-audit/custom-configs/README.md'}`);
+    }
+    textLines.push('----------------------------------------------------------------------------------------------------');
+  }
   textLines.push(`Not Checked: ${notChecked.join('; ') || 'None'}`);
   textLines.push('Renderer: Built-in deterministic PDF 1.4 writer (no external headless browser required)');
 
@@ -239,6 +283,7 @@ function emitSecurityReportPdfBuffer({
 
 module.exports = {
   loadSealSvgSafe,
+  loadPersonaSealSvg,
   severityColor,
   emitSecurityReportHtml,
   emitSecurityReportPdfBuffer,

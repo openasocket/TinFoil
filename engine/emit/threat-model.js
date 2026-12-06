@@ -117,6 +117,7 @@ function emitThreatModelMarkdown({
   findings = [],
   neckbeard = null,
   attackSurface = null,
+  customConfigs = null,
   gitStamp = {},
   notChecked = [],
 }) {
@@ -187,6 +188,17 @@ function emitThreatModelMarkdown({
     lines.push(`- **Graph Gaps Auto-Filled:** ${attackSurface.gapsFilled.join('; ')}`);
   }
   lines.push(`- **Not checked:** ${notChecked.length ? notChecked.join('; ') : 'All configured SAST/DAST adapters executed.'}`);
+  const customList = (customConfigs && Array.isArray(customConfigs.configs)) ? customConfigs.configs : [];
+  if (customList.length > 0) {
+    lines.push('');
+    lines.push('### Custom Scanner Configurations & Defensive Modules Applied', '');
+    lines.push(`User copies saved under \`${mdTableCell(customConfigs.outDir || 'security-audit/custom-configs', 120)}\` (index: \`${mdTableCell(customConfigs.readmeRel || 'security-audit/custom-configs/README.md', 140)}\`).`, '');
+    lines.push('| Tool | Kind | Copy Path | Rationale |');
+    lines.push('|---|---|---|---|');
+    for (const c of customList) {
+      lines.push(`| \`${mdTableCell(c.toolId || '', 40)}\` | \`${mdTableCell(c.kind || 'config', 32)}\` | \`${mdTableCell(c.relPath || '', 120)}\` | ${mdTableCell(c.rationale || '', 160)} |`);
+    }
+  }
   lines.push('');
 
   return lines.join('\n');
