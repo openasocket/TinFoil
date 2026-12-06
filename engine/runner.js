@@ -12,8 +12,10 @@ const { validateConfigFileBeforeRun } = require('./config-validator');
 const { isEnclaveMode, resolvePinnedMirror } = require('./datasets');
 const {
   assertNoSymlinksInTree,
+  assertNotSymlinkIfExists,
   filterWindowsPathext,
   getHomeDir,
+  readRegularFileBounded,
   resolveContainedPath,
   writeAtomicNoFollow,
 } = require('../lib/fs-safe');
@@ -122,9 +124,8 @@ function isOfflineMode(opts = {}, env = process.env) {
 
 function validateNucleiTemplatePathRecursive(tplPath) {
   validateConfigFileBeforeRun('nuclei', tplPath);
-  if (!fs.existsSync(tplPath)) return;
-  const st = fs.lstatSync(tplPath);
-  if (!st.isDirectory()) return;
+  const st = assertNotSymlinkIfExists(tplPath, 'nuclei template path');
+  if (!st || !st.isDirectory()) return;
   assertNoSymlinksInTree(tplPath, 'nuclei template directory');
   const stack = [tplPath];
   while (stack.length > 0) {
@@ -501,13 +502,23 @@ function writeRawCapture(repoRoot, fileName, content) {
 function findSqlmapOutputFile(outDir, targetUrl) {
   try {
     const host = new URL(targetUrl).hostname;
-    const hostDir = path.join(outDir, host);
-    for (const candidate of [path.join(hostDir, 'log'), path.join(hostDir, 'results.csv')]) {
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+    for (const relCandidate of [path.join(host, 'log'), path.join(host, 'results.csv')]) {
+      try {
+        const contained = resolveContainedPath(outDir, relCandidate, 'sqlmap output');
+        const st = assertNotSymlinkIfExists(contained.absPath, 'sqlmap output');
+        if (st && st.isFile()) return contained.absPath;
+      } catch { /* skip invalid or symlinked candidate */ }
     }
-    if (fs.existsSync(outDir)) {
+    const dirStat = assertNotSymlinkIfExists(outDir, 'sqlmap output directory');
+    if (dirStat && dirStat.isDirectory()) {
       const csvFiles = fs.readdirSync(outDir).filter((f) => f.endsWith('.csv')).sort();
-      if (csvFiles.length > 0) return path.join(outDir, csvFiles[0]);
+      for (const csv of csvFiles) {
+        try {
+          const contained = resolveContainedPath(outDir, csv, 'sqlmap csv output');
+          const st = assertNotSymlinkIfExists(contained.absPath, 'sqlmap csv output');
+          if (st && st.isFile()) return contained.absPath;
+        } catch { /* skip symlinked csv */ }
+      }
     }
   } catch { /* ignore */ }
   return null;
@@ -628,15 +639,18 @@ async function runScanner({
     fs.mkdirSync(path.dirname(outFile), { recursive: true, mode: 0o700 });
   }
 
+  const baseChildEnv = opts.env;
   const childEnv = effectiveOffline
     ? {
-      ...env,
+      ...baseChildEnv,
       SEMGREP_SEND_METRICS: 'off',
       GRYPE_DB_AUTO_UPDATE: 'false',
+      GRYPE_CHECK_FOR_APP_UPDATE: 'false',
+      SYFT_CHECK_FOR_APP_UPDATE: 'false',
       TRIVY_SKIP_DB_UPDATE: 'true',
       TRIVY_OFFLINE_SCAN: 'true',
     }
-    : env;
+    : baseChildEnv;
 
   const res = runCommand(toolInfo.binary, args, {
     cwd: repoRoot,
@@ -652,20 +666,24 @@ async function runScanner({
     if (spec.writesToStdout && typeof res.stdout === 'string' && res.stdout.trim()) {
       writeAtomicNoFollow(outFile, res.stdout, `${toolId} stdout capture`, 0o600, outDir);
     } else if (toolId === 'checkov' && !fs.existsSync(outFile)) {
-      const checkovSarif = path.join(outDir, 'results_sarif.sarif');
-      if (fs.existsSync(checkovSarif)) {
-        writeAtomicNoFollow(outFile, fs.readFileSync(checkovSarif, 'utf8'), 'checkov sarif capture', 0o600, outDir);
+      const checkovSarif = resolveContainedPath(outDir, 'results_sarif.sarif', 'checkov sarif capture').absPath;
+      const checkovStat = assertNotSymlinkIfExists(checkovSarif, 'checkov sarif capture');
+      if (checkovStat && checkovStat.isFile()) {
+        const sarifText = readRegularFileBounded(checkovSarif, MAX_RAW_CAPTURE_BYTES, 'checkov sarif capture', outDir);
+        writeAtomicNoFollow(outFile, sarifText, 'checkov sarif capture', 0o600, outDir);
       }
     } else if (toolId === 'sqlmap' && !fs.existsSync(outFile) && auth && auth.targetUrl) {
       const sqlmapOut = findSqlmapOutputFile(outDir, auth.targetUrl);
       if (sqlmapOut) {
-        writeAtomicNoFollow(outFile, fs.readFileSync(sqlmapOut, 'utf8'), 'sqlmap capture', 0o600, outDir);
+        const sqlmapText = readRegularFileBounded(sqlmapOut, MAX_RAW_CAPTURE_BYTES, 'sqlmap capture', outDir);
+        writeAtomicNoFollow(outFile, sqlmapText, 'sqlmap capture', 0o600, outDir);
       }
     } else if (toolId === 'nuclei' && !res.error && res.status === 0 && !fs.existsSync(outFile)) {
       // Nuclei omits creating -o when 0 findings match; materialize an empty 0o600 JSONL receipt
       writeAtomicNoFollow(outFile, '', 'nuclei clean capture', 0o600, outDir);
     }
-    if (fs.existsSync(outFile)) {
+    const outStat = assertNotSymlinkIfExists(outFile, `${toolId} output capture`);
+    if (outStat && outStat.isFile()) {
       try { fs.chmodSync(outFile, 0o600); } catch { /* ignore on win32 */ }
     }
   }

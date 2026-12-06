@@ -881,9 +881,9 @@ function resolveMirrorRootPath(bundle) {
 
   // Multiple files across mixed top-level paths -> prefer version subdir if it exists and is a directory
   if (bundle.version && bundle.version !== 'unversioned') {
-    const verDir = path.join(bundle.datasetDir, bundle.version);
-    const st = assertNotSymlinkIfExists(verDir, `${bundle.id} version directory`);
-    if (st && st.isDirectory()) return verDir;
+    const containedVer = resolveContainedPath(bundle.datasetDir, bundle.version, `${bundle.id} version directory`);
+    const st = assertNotSymlinkIfExists(containedVer.absPath, `${bundle.id} version directory`);
+    if (st && st.isDirectory()) return containedVer.absPath;
   }
 
   return bundle.files[0].absPath;
@@ -927,7 +927,7 @@ function resolvePinnedMirror(kind, env = process.env, options = {}) {
   const validateSingleMirrorFile = (absPath, relFromDataset) => {
     const verified = verifiedByRel.get(relFromDataset);
     const isRuleExt = /\.(?:ya?ml|json|toml|conf|tsv|txt)$/i.test(absPath);
-    if (!verified && isRuleExt) {
+    if (!verified) {
       throw makeError(
         'MIRROR_UNVERIFIED_FILE',
         `Mirror ${datasetId} contains unverified file not listed in current.json SHA-256 manifest: ${relFromDataset}`
@@ -1078,12 +1078,17 @@ function inspectDatasets(env = process.env, options = {}) {
       tampered.push(id);
       const code = (err && err.code) || 'DATASET_INTEGRITY_ERROR';
       const status = code === 'DATASET_SYMLINK_REJECTED' ? 'symlink-rejected' : 'tampered';
+      const safeErrMsg = cleanStr(
+        String((err && err.message) || '')
+          .replace(/(?:[A-Za-z]:\\|\/)(?:[^\s:'"`<>|]+[/\\])+[^\s:'"`<>|]*/g, '<local-path>'),
+        160
+      );
       datasets[id] = {
         id,
         kind: spec.kind,
         status,
         errorCode: code,
-        error: cleanStr(err && err.message, 160),
+        error: safeErrMsg,
       };
       notChecked.push(`dataset:${id} (${status}: ${code})`);
     }

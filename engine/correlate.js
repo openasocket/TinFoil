@@ -163,11 +163,11 @@ function lookupExploitIntelForFinding(finding, datasetIntel) {
 
 function resolveEffectiveReachabilityFactor(finding, { hasAttackGraph = false } = {}) {
   const ver = finding && finding.verification;
+  if (ver === 'dast-confirmed' || ver === 'test-confirmed') {
+    return REACHABILITY_FACTORS.unguardedEntry;
+  }
   const reach = finding && finding.reachability;
   if (reach && typeof reach === 'object') {
-    if (reach.unreachableStatic && (ver === 'dast-confirmed' || ver === 'test-confirmed')) {
-      return REACHABILITY_FACTORS.unguardedEntry;
-    }
     if (typeof reach.reachabilityFactor === 'number' && Number.isFinite(reach.reachabilityFactor)) {
       return Math.max(0, Math.min(1, Math.round(reach.reachabilityFactor * 100) / 100));
     }
@@ -180,9 +180,6 @@ function resolveEffectiveReachabilityFactor(finding, { hasAttackGraph = false } 
       return REACHABILITY_FACTORS.unreachableStatic;
     }
   }
-  if (ver === 'dast-confirmed' || ver === 'test-confirmed') {
-    return REACHABILITY_FACTORS.unguardedEntry;
-  }
   if (hasAttackGraph && finding && finding.location && finding.location.file && finding.location.sink !== 'supply') {
     return ver === 'static-only'
       ? REACHABILITY_FACTORS.unreachableStatic
@@ -193,13 +190,13 @@ function resolveEffectiveReachabilityFactor(finding, { hasAttackGraph = false } 
 
 function resolveVexStatus(finding, reachabilityFactor) {
   if (finding && finding.status === 'false-positive') return 'not_affected';
+  const ver = finding && finding.verification;
+  if (ver === 'dast-confirmed' || ver === 'test-confirmed') return 'affected';
   const reach = finding && finding.reachability;
   if (reach && typeof reach.vexStatus === 'string' && VEX_PRIORITY[reach.vexStatus]) {
     return reach.vexStatus;
   }
   if (reach && reach.reachableFromEntry) return 'affected';
-  const ver = finding && finding.verification;
-  if (ver === 'dast-confirmed' || ver === 'test-confirmed') return 'affected';
   const isSupply = Boolean((finding && finding.location && finding.location.sink === 'supply') || (finding && finding.packageName));
   if (isSupply && reachabilityFactor <= REACHABILITY_FACTORS.unreachableStatic) {
     return 'not_affected';
