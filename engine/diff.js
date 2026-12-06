@@ -570,7 +570,7 @@ function diffAuditSnapshots({
   };
 
   // Deterministically shrink arrays to stay strictly <= cap UTF-8 bytes:
-  // trim resolvedFindings first, then lower-priority newFindings, then bridgeRegressions, then kevRegressions.
+  // trim resolvedFindings first, then bridgeRegressions, then lower-priority newFindings, then kevRegressions.
   const shrinkCount = (current, builder) => {
     let lo = 0;
     let hi = current;

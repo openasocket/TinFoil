@@ -250,6 +250,15 @@ test('manifest & verify red-team: detects tampered audit-manifest.json self-dige
   assert.equal(symManifest.ok, false);
   assert.ok(symManifest.symlinkViolations.includes('.local/security-audit/audit-manifest.json'));
 
+  // Relocating a valid manifest into a different outDir fails closed (manifest-outdir-mismatch)
+  const relocatedDir = path.join(repoRoot, 'security-audit');
+  fs.mkdirSync(relocatedDir, { recursive: true });
+  fs.writeFileSync(path.join(relocatedDir, MANIFEST_FILENAME), backupManifest);
+  const relocatedReport = verifyAuditManifest({ repoRoot, outDir: 'security-audit' });
+  assert.equal(relocatedReport.ok, false);
+  assert.equal(relocatedReport.exitCode, 2);
+  assert.ok(relocatedReport.mismatches.some((m) => m.reason === 'manifest-outdir-mismatch'));
+
   // Out-of-root traversal in --out fails closed
   const escapeReport = verifyAuditManifest({ repoRoot, outDir: '../../etc' });
   assert.equal(escapeReport.ok, false);
