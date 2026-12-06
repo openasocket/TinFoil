@@ -14,6 +14,9 @@ const CSV_HEADERS = [
   'ID',
   'Severity',
   'CVSS',
+  'Priority',
+  'EPSS',
+  'KEV',
   'Status',
   'Verification',
   'CWE',
@@ -28,6 +31,57 @@ const CSV_HEADERS = [
   'RootFix',
 ];
 
+const VALID_VEX_STATUSES = new Set(['affected', 'under_investigation', 'not_affected']);
+const VALID_PRIORITY_BASES = new Set(['epss-kev-reachability', 'cvss-reachability-fallback']);
+
+function normalizeExploitPriority(finding) {
+  const ep = finding && finding.exploitPriority && typeof finding.exploitPriority === 'object'
+    ? finding.exploitPriority
+    : null;
+  const rawCvss = finding && finding.cvss && typeof finding.cvss.score === 'number' && Number.isFinite(finding.cvss.score)
+    ? Math.max(0, Math.min(10, finding.cvss.score))
+    : 0;
+  const reachFactor = (ep && typeof ep.reachabilityFactor === 'number' && Number.isFinite(ep.reachabilityFactor))
+    ? Math.max(0, Math.min(1, Math.round(ep.reachabilityFactor * 100) / 100))
+    : (finding && finding.reachability && typeof finding.reachability.reachabilityFactor === 'number' && Number.isFinite(finding.reachability.reachabilityFactor)
+      ? Math.max(0, Math.min(1, Math.round(finding.reachability.reachabilityFactor * 100) / 100))
+      : 0.5);
+  const score = (ep && typeof ep.score === 'number' && Number.isFinite(ep.score))
+    ? Math.max(0, Math.min(100, Math.round(ep.score * 10) / 10))
+    : Math.max(0, Math.min(100, Math.round((rawCvss * 10 * reachFactor) * 10) / 10));
+  const epss = (ep && typeof ep.epss === 'number' && Number.isFinite(ep.epss))
+    ? Math.max(0, Math.min(1, Math.round(ep.epss * 100000) / 100000))
+    : null;
+  const kev = Boolean(ep && ep.kev);
+  const vexRaw = ep && typeof ep.vexStatus === 'string' ? ep.vexStatus.trim() : '';
+  const vexStatus = VALID_VEX_STATUSES.has(vexRaw)
+    ? vexRaw
+    : (finding && finding.reachability && typeof finding.reachability.vexStatus === 'string' && VALID_VEX_STATUSES.has(finding.reachability.vexStatus.trim())
+      ? finding.reachability.vexStatus.trim()
+      : 'under_investigation');
+  const basisRaw = ep && typeof ep.basis === 'string' ? ep.basis.trim() : '';
+  const basis = VALID_PRIORITY_BASES.has(basisRaw)
+    ? basisRaw
+    : ((kev || epss !== null) ? 'epss-kev-reachability' : 'cvss-reachability-fallback');
+  const kevDueDate = ep && typeof ep.kevDueDate === 'string' ? sanitizeText(ep.kevDueDate, 32) : '';
+  const capec = (ep && Array.isArray(ep.capec))
+    ? [...new Set(ep.capec.map((c) => sanitizeText(c, 32)).filter(Boolean))].sort()
+    : [];
+  const osvMatched = Boolean(ep && ep.osvMatched);
+
+  return {
+    score,
+    epss,
+    kev,
+    ...(kevDueDate ? { kevDueDate } : {}),
+    reachabilityFactor: reachFactor,
+    ...(capec.length > 0 ? { capec } : {}),
+    ...(osvMatched ? { osvMatched: true } : {}),
+    vexStatus,
+    basis,
+  };
+}
+
 function redactCsvText(val) {
   return String(val ?? '')
     .split(/\r?\n/)
@@ -39,10 +93,14 @@ function emitFindingsCsv(findings = []) {
   const rows = [CSV_HEADERS.join(',')];
   for (const f of findings) {
     const loc = f.location || {};
+    const ep = normalizeExploitPriority(f);
     const cells = [
       f.id,
       f.severity,
       (f.cvss && f.cvss.score) ?? 0,
+      ep.score,
+      ep.epss !== null ? ep.epss : '',
+      ep.kev ? 'yes' : 'no',
       f.status,
       f.verification,
       (f.cwe || []).join('; '),
@@ -61,8 +119,21 @@ function emitFindingsCsv(findings = []) {
   return rows.join('\n') + '\n';
 }
 
-function emitFindingsJson({ findings = [], gitStamp = {}, scannersRun = [], notChecked = [], persona = 'pete' }) {
+function emitFindingsJson({ findings = [], gitStamp = {}, scannersRun = [], notChecked = [], persona = 'pete', customConfigs = null }) {
   const { counts, posture } = summarizeCounts(findings);
+  const customList = (customConfigs && Array.isArray(customConfigs.configs))
+    ? customConfigs.configs.map((c) => ({
+      toolId: sanitizeText(c.toolId, 48),
+      kind: sanitizeText(c.kind, 32),
+      relPath: normalizeRepoRelPath(c.relPath || ''),
+      sha256: sanitizeText(c.sha256, 64),
+      rationale: sanitizeText(redactEvidence(c.rationale || '').text, 240),
+    }))
+    : [];
+  const normalizedFindings = findings.map((f) => ({
+    ...f,
+    exploitPriority: normalizeExploitPriority(f),
+  }));
   return {
     schemaVersion: 1,
     persona: persona === 'petra' ? 'petra' : 'pete',
@@ -72,8 +143,9 @@ function emitFindingsJson({ findings = [], gitStamp = {}, scannersRun = [], notC
     posture,
     scannersRun: [...new Set(scannersRun.map((s) => sanitizeText(s, 48).toLowerCase()).filter(Boolean))].sort(),
     notChecked: notChecked.map((s) => sanitizeText(s, 160)).filter(Boolean),
+    ...(customList.length > 0 ? { customConfigs: customList } : {}),
     counts,
-    findings,
+    findings: normalizedFindings,
   };
 }
 
@@ -86,6 +158,7 @@ function buildCensoredTinfoilStore({
   outDirRel = 'security-audit',
   hasDastAttestation = false,
   hasAttackSurface = false,
+  hasCustomConfigs = false,
   shared = true,
 }) {
   const { counts, posture } = summarizeCounts(findings);
@@ -106,6 +179,9 @@ function buildCensoredTinfoilStore({
   }
   if (hasDastAttestation) {
     artifacts.dastAttestation = `${safeOut}/dast-authorization-attestation.json`;
+  }
+  if (hasCustomConfigs) {
+    artifacts.customConfigs = `${safeOut}/custom-configs/manifest.json`;
   }
 
   const indexFindings = findings.slice(0, 5000).map((f) => {
@@ -160,6 +236,7 @@ function buildCensoredTinfoilStore({
 
 module.exports = {
   CSV_HEADERS,
+  normalizeExploitPriority,
   emitFindingsCsv,
   emitFindingsJson,
   buildCensoredTinfoilStore,
