@@ -13,17 +13,40 @@
 //   4. Anti-Hiding Invariant: rejects any auto-generated exclusion/allowlist pattern that would
 //      suppress a `.neckbeard.json` `[ext]->[int]` bridge file or `.ai-audit/` PRISM >= 0.60 hotspot.
 
+//   5. Pinned Local Mirror Guardrail (`validatePinnedMirrorDir`): strictly confines read-only
+//      local mirrors under `resolveCrewConfigDir(env)/datasets/` with symlink refusal, bounded
+//      reads, zero remote URLs, and HTTP-only Nuclei template enforcement.
+//   6. Headless Chrome / CDP Guardrail (`assertSafeHeadlessChromeArgs`): requires both
+//      `--use-mock-keychain` and `--password-store=basic` (plus loopback-only CDP bind) to
+//      prevent macOS Keychain / Linux secret-store popups or credential leakage during DAST.
+
 const fs = require('fs');
 const path = require('path');
 const {
+  assertNoAncestorSymlinks,
   assertNoSymlinksInTree,
   assertNotSymlinkIfExists,
   readRegularFileBounded,
+  resolveContainedPath,
+  resolveCrewConfigDir,
 } = require('../lib/fs-safe');
 const { normalizeRepoRelPath } = require('../lib/censor');
 
 const MAX_CONFIG_BYTES = 512 * 1024;
+const MAX_MIRROR_FILES = 10000;
 const REMOTE_URL_RE = /^https?:\/\//i;
+const ANY_URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+const MIRROR_TOOL_ALIASES = Object.freeze({
+  semgrep: 'semgrep',
+  'semgrep-rules': 'semgrep',
+  nuclei: 'nuclei',
+  'nuclei-templates': 'nuclei',
+});
+const REQUIRED_HEADLESS_CHROME_FLAGS = Object.freeze([
+  '--use-mock-keychain',
+  '--password-store=basic',
+]);
+const LOOPBACK_CDP_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
 // Forbidden Nuclei template protocol/execution blocks (YAML top-level or list-item keys, quoted or unquoted)
 const NUCLEI_FORBIDDEN_PROTOCOL_RE = /^\s*(?:-\s*)?['"]?(?:code|headless|javascript|file|websocket|dns|network|whois|ssl|workflows)['"]?\s*:/im;
@@ -240,11 +263,294 @@ function validateConfigFileBeforeRun(toolId, targetPath, options = {}) {
   return { ok: true, validatedFiles: 1 };
 }
 
+function wrapMirrorFsError(err, defaultCode = 'MIRROR_SYMLINK_REJECTED') {
+  if (err && typeof err.code === 'string' && /^(?:MIRROR_|CONFIG_|NUCLEI_|SQLMAP_|REMOTE_CONFIG_|INVALID_CONFIG_)/.test(err.code)) {
+    return err;
+  }
+  const msg = String((err && err.message) || err || 'Pinned mirror validation failed');
+  const wrapped = new Error(msg);
+  if (/symlink|ELOOP/i.test(msg)) {
+    wrapped.code = 'MIRROR_SYMLINK_REJECTED';
+  } else if (/out-of-root|escapes/i.test(msg)) {
+    wrapped.code = 'MIRROR_OUTSIDE_DATASETS_ROOT';
+  } else if (/exceeds max size/i.test(msg)) {
+    wrapped.code = 'CONFIG_TOO_LARGE';
+  } else {
+    wrapped.code = defaultCode;
+  }
+  return wrapped;
+}
+
+function validatePinnedMirrorDir(toolId, dirPath, env = process.env, options = {}) {
+  const rawTool = String(toolId || '').trim().toLowerCase();
+  if (!rawTool) {
+    const err = new Error('Invalid toolId for pinned mirror validation');
+    err.code = 'INVALID_CONFIG_PATH';
+    throw err;
+  }
+  const tool = MIRROR_TOOL_ALIASES[rawTool] || rawTool;
+  const raw = String(dirPath || '').trim();
+  if (!raw || raw.includes('\0')) {
+    const err = new Error(`Invalid pinned mirror path for ${tool}`);
+    err.code = 'INVALID_CONFIG_PATH';
+    throw err;
+  }
+  if (REMOTE_URL_RE.test(raw) || ANY_URL_SCHEME_RE.test(raw)) {
+    const err = new Error(`Remote config URL blocked for ${tool} pinned mirror: "${raw}"`);
+    err.code = 'REMOTE_CONFIG_URL_BLOCKED';
+    throw err;
+  }
+  const normalizedSegments = raw.replace(/\\/g, '/').split('/');
+  if (normalizedSegments.includes('..')) {
+    const err = new Error(`Path traversal ("..") blocked in pinned mirror path for ${tool}: "${raw}"`);
+    err.code = 'CONFIG_PATH_TRAVERSAL';
+    throw err;
+  }
+
+  const safeEnv = env || process.env;
+  let configDir;
+  let datasetsRoot;
+  let datasetsStat;
+  try {
+    configDir = resolveCrewConfigDir(safeEnv);
+    datasetsRoot = path.join(configDir, 'datasets');
+    assertNoAncestorSymlinks(configDir, 'CREW_CONFIG_DIR');
+    assertNotSymlinkIfExists(configDir, 'CREW_CONFIG_DIR');
+    assertNoAncestorSymlinks(datasetsRoot, 'datasets root');
+    datasetsStat = assertNotSymlinkIfExists(datasetsRoot, 'datasets root');
+  } catch (err) {
+    throw wrapMirrorFsError(err, 'MIRROR_SYMLINK_REJECTED');
+  }
+
+  if (!datasetsStat || !datasetsStat.isDirectory()) {
+    const err = new Error(`Pinned mirror directory for ${tool} rejected: datasets root does not exist under CREW_CONFIG_DIR`);
+    err.code = 'MIRROR_OUTSIDE_DATASETS_ROOT';
+    throw err;
+  }
+
+  if (path.isAbsolute(raw)) {
+    try {
+      assertNotSymlinkIfExists(raw, `${tool} pinned mirror directory`);
+    } catch (err) {
+      throw wrapMirrorFsError(err, 'MIRROR_SYMLINK_REJECTED');
+    }
+  }
+
+  let contained;
+  try {
+    contained = resolveContainedPath(datasetsRoot, raw, `${tool} pinned mirror directory`);
+  } catch (err) {
+    throw wrapMirrorFsError(err, 'MIRROR_OUTSIDE_DATASETS_ROOT');
+  }
+
+  if (!contained.relPosix) {
+    const err = new Error(`Pinned mirror path for ${tool} must be a subdirectory strictly under datasets/`);
+    err.code = 'MIRROR_OUTSIDE_DATASETS_ROOT';
+    throw err;
+  }
+
+  let dirStat;
+  try {
+    dirStat = assertNotSymlinkIfExists(contained.absPath, `${tool} pinned mirror directory`);
+  } catch (err) {
+    throw wrapMirrorFsError(err, 'MIRROR_SYMLINK_REJECTED');
+  }
+  if (!dirStat) {
+    const err = new Error(`Pinned mirror directory for ${tool} does not exist: ${contained.relPosix}`);
+    err.code = 'CONFIG_NOT_FOUND';
+    throw err;
+  }
+  if (!dirStat.isDirectory()) {
+    const err = new Error(`Pinned mirror path for ${tool} must be a directory: ${contained.relPosix}`);
+    err.code = 'MIRROR_INVALID_DIR';
+    throw err;
+  }
+
+  try {
+    assertNoSymlinksInTree(contained.absPath, `${tool} pinned mirror directory`);
+  } catch (err) {
+    throw wrapMirrorFsError(err, 'MIRROR_SYMLINK_REJECTED');
+  }
+
+  const maxFiles = Number.isInteger(options.maxFiles) && options.maxFiles > 0
+    ? Math.min(options.maxFiles, MAX_MIRROR_FILES)
+    : MAX_MIRROR_FILES;
+  const stack = [contained.absPath];
+  let validatedFiles = 0;
+  let validatedRuleFiles = 0;
+  let scannedFiles = 0;
+
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1));
+    for (const ent of entries) {
+      const child = path.join(dir, ent.name);
+      try {
+        assertNotSymlinkIfExists(child, `${tool} mirror entry ${ent.name}`);
+      } catch (err) {
+        throw wrapMirrorFsError(err, 'MIRROR_SYMLINK_REJECTED');
+      }
+      if (ent.isDirectory()) {
+        stack.push(child);
+      } else if (ent.isFile()) {
+        scannedFiles += 1;
+        if (scannedFiles > maxFiles) {
+          const err = new Error(`Pinned mirror directory for ${tool} exceeds maximum file limit (${maxFiles})`);
+          err.code = 'MIRROR_TOO_MANY_FILES';
+          throw err;
+        }
+        const isYaml = /\.(?:ya?ml)$/i.test(ent.name);
+        const isConfigExt = /\.(?:ya?ml|json|toml|conf|tsv|txt)$/i.test(ent.name);
+        if (tool === 'nuclei') {
+          if (isYaml) {
+            let text;
+            try {
+              text = readRegularFileBounded(child, MAX_CONFIG_BYTES, ent.name, contained.root);
+            } catch (err) {
+              throw wrapMirrorFsError(err, 'CONFIG_TOO_LARGE');
+            }
+            validateGeneratedConfig('nuclei', text, options);
+            validatedFiles += 1;
+            validatedRuleFiles += 1;
+          } else if (isConfigExt) {
+            let text;
+            try {
+              text = readRegularFileBounded(child, MAX_CONFIG_BYTES, ent.name, contained.root);
+            } catch (err) {
+              throw wrapMirrorFsError(err, 'CONFIG_TOO_LARGE');
+            }
+            validateGeneratedConfig('generic', text, options);
+            validatedFiles += 1;
+          }
+        } else if (isConfigExt) {
+          let text;
+          try {
+            text = readRegularFileBounded(child, MAX_CONFIG_BYTES, ent.name, contained.root);
+          } catch (err) {
+            throw wrapMirrorFsError(err, 'CONFIG_TOO_LARGE');
+          }
+          validateGeneratedConfig(tool, text, options);
+          validatedFiles += 1;
+          if (ent.name.toLowerCase() !== 'current.json') {
+            validatedRuleFiles += 1;
+          }
+        }
+      } else {
+        const err = new Error(`Refusing non-regular file in ${tool} pinned mirror: ${ent.name}`);
+        err.code = 'MIRROR_INVALID_ENTRY';
+        throw err;
+      }
+    }
+  }
+
+  if (validatedRuleFiles === 0) {
+    const err = new Error(`Pinned mirror directory for ${tool} contains zero valid rule/template files`);
+    err.code = 'MIRROR_EMPTY';
+    throw err;
+  }
+
+  return {
+    ok: true,
+    toolId: tool,
+    mirrorDir: contained.absPath,
+    relUnderDatasets: contained.relPosix,
+    validatedFiles,
+    validatedRuleFiles,
+    readOnly: true,
+  };
+}
+
+function assertSafeHeadlessChromeArgs(args) {
+  if (!Array.isArray(args)) {
+    const err = new Error('Invalid headless Chrome/CDP launch arguments: expected an argument array');
+    err.code = 'CHROME_INVALID_ARGS';
+    throw err;
+  }
+
+  const normalized = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const item = args[i];
+    if (typeof item !== 'string' || item.includes('\0')) {
+      const err = new Error(`Invalid headless Chrome/CDP argument at index ${i}: expected NUL-free string`);
+      err.code = 'CHROME_INVALID_ARGS';
+      throw err;
+    }
+    normalized.push(item.trim());
+  }
+
+  const hasMockKeychain = normalized.includes('--use-mock-keychain');
+  const hasBasicPasswordStore = normalized.includes('--password-store=basic');
+
+  const missingFlags = [];
+  if (!hasMockKeychain) missingFlags.push('--use-mock-keychain');
+  if (!hasBasicPasswordStore) missingFlags.push('--password-store=basic');
+
+  if (missingFlags.length > 0) {
+    const err = new Error(
+      `Unsafe headless Chrome/CDP launch flags blocked: missing required ${missingFlags.join(' and ')}`
+    );
+    err.code = 'CHROME_UNSAFE_HEADLESS_ARGS';
+    err.missingFlags = missingFlags;
+    throw err;
+  }
+
+  for (let i = 0; i < normalized.length; i += 1) {
+    const flag = normalized[i];
+    const lower = flag.toLowerCase();
+    if (lower.startsWith('--password-store=') && flag !== '--password-store=basic') {
+      const err = new Error(
+        `Unsafe headless Chrome/CDP launch flags blocked: conflicting "${flag}" overrides --password-store=basic`
+      );
+      err.code = 'CHROME_UNSAFE_HEADLESS_ARGS';
+      throw err;
+    }
+    if (lower === '--password-store') {
+      const next = normalized[i + 1];
+      if (!next || next !== 'basic') {
+        const err = new Error(
+          'Unsafe headless Chrome/CDP launch flags blocked: conflicting --password-store overrides --password-store=basic'
+        );
+        err.code = 'CHROME_UNSAFE_HEADLESS_ARGS';
+        throw err;
+      }
+    }
+    if (lower.startsWith('--remote-debugging-address=')) {
+      const host = flag.slice('--remote-debugging-address='.length).trim().toLowerCase();
+      if (!LOOPBACK_CDP_HOSTS.has(host)) {
+        const err = new Error(
+          `Unsafe headless Chrome/CDP bind address blocked: "${host}" is not loopback`
+        );
+        err.code = 'CHROME_UNSAFE_CDP_BIND';
+        throw err;
+      }
+    } else if (lower === '--remote-debugging-address') {
+      const host = String(normalized[i + 1] || '').trim().toLowerCase();
+      if (!LOOPBACK_CDP_HOSTS.has(host)) {
+        const err = new Error(
+          `Unsafe headless Chrome/CDP bind address blocked: "${host || '<missing>'}" is not loopback`
+        );
+        err.code = 'CHROME_UNSAFE_CDP_BIND';
+        throw err;
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    args: [...args],
+    requiredFlags: [...REQUIRED_HEADLESS_CHROME_FLAGS],
+  };
+}
+
 module.exports = {
   MAX_CONFIG_BYTES,
+  MAX_MIRROR_FILES,
+  REQUIRED_HEADLESS_CHROME_FLAGS,
   collectProtectedFiles,
   exclusionPatternMatchesFile,
   validateExclusionsAgainstProtectedPaths,
   validateGeneratedConfig,
   validateConfigFileBeforeRun,
+  validatePinnedMirrorDir,
+  assertSafeHeadlessChromeArgs,
 };
