@@ -31,13 +31,14 @@ TinFoil's art direction mirrors NeckBeard's high-contrast **monochrome hand-inke
 
 ## 3. On-Disk Asset Pack (`assets/`)
 
-TinFoil ships **18 on-disk visual assets** (**5 SVGs** and **13 PNGs**):
+TinFoil ships **19 on-disk visual assets** (**6 SVGs** and **13 PNGs**):
 
 | Asset | Format & Measured Dimensions | Purpose |
 |---|---|---|
 | `assets/badge.svg` | SVG `456×28` (`viewBox="0 0 456 28"`) | README verification shield (visible text: `TinFoil Verified \| Scoped & Attested \| SARIF 2.1.0 + DAST`) |
 | `assets/logo.svg` | SVG `256×256` (`viewBox="0 0 256 256"`) | Scalable vector emblem for UI & package distribution |
-| `assets/seal.svg` | SVG `256×256` (`viewBox="0 0 256 256"`) | Circular embossed security attestation seal embedded inline in `security-report.html` only (not `security-report.pdf`) |
+| `assets/seal.svg` | SVG `256×256` (`viewBox="0 0 256 256"`) | Circular `TINFOIL SCANNED` hybrid attestation seal featuring Paranoid Pete's comic-ink face medallion + canonical Crew Signal Compass `C` crest (embedded inline in `security-report.html` for `--persona pete`) |
+| `assets/seal-petra.svg` | SVG `256×256` (`viewBox="0 0 256 256"`) | Matching `TINFOIL SCANNED` hybrid attestation seal featuring Paranoid Petra's comic-ink face medallion + Crew Signal Compass `C` crest (embedded inline in `security-report.html` for `--persona petra`) |
 | `assets/icons/pete.svg` | SVG `128×128` (`viewBox="0 0 128 128"`) | Vector icon for Paranoid Pete |
 | `assets/icons/petra.svg` | SVG `128×128` (`viewBox="0 0 128 128"`) | Vector icon for Paranoid Petra |
 | `assets/logo.png` | PNG `1024×1024` (RGBA) | Primary monochrome black-ink portrait of Paranoid Pete (light-mode README) |
