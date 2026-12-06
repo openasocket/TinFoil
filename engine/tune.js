@@ -15,6 +15,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { spawnSync } = require('child_process');
 const { buildAttackSurfaceGraph } = require('./attack-graph');
 const { SCANNER_CATALOG } = require('./runner');
 const {
@@ -41,7 +42,8 @@ const MAX_SCAN_FILES = 600;
 const MAX_READ_BYTES = 256 * 1024;
 const SKIP_DIRS = new Set([
   '.git', 'node_modules', 'target', 'dist', 'build', 'out', 'coverage', '.next', '.nuxt',
-  '.venv', 'venv', '__pycache__', 'vendor', '.security-audit', 'security-audit',
+  '.venv', 'venv', '__pycache__', 'vendor', 'sources', 'eval-fixtures', '.local',
+  '.security-audit', 'security-audit',
   'rustygraphify-out', '.maestro', '.sloptimize', '.ai-audit', '.cache',
 ]);
 
@@ -84,12 +86,122 @@ function yamlScalar(str) {
   return JSON.stringify(sanitizeText(String(str || ''), 240));
 }
 
-function walkRepoFiles(repoRoot, limit = MAX_SCAN_FILES) {
+function formatSemgrepPatternScalar(pattern) {
+  const s = String(pattern || '');
+  const needsQuoting = /:\s|[{}[\]#"'`]|^[!&*?\->|%@]|\s$/.test(s);
+  if (!needsQuoting) return s;
+  return `'${s.replace(/'/g, "''")}'`;
+}
+
+function buildExcludedDirMatchers(extraExcludeDirs = []) {
+  const names = new Set(SKIP_DIRS);
+  const prefixes = [];
+  if (Array.isArray(extraExcludeDirs)) {
+    for (const raw of extraExcludeDirs) {
+      if (typeof raw !== 'string') continue;
+      const clean = raw.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+|\/+$/g, '');
+      if (!clean || clean === '.' || clean === '..') continue;
+      if (clean.includes('/')) {
+        prefixes.push(clean);
+      } else {
+        names.add(clean);
+      }
+    }
+  }
+  return { names, prefixes };
+}
+
+function isRelPathExcluded(relPosix, matchers) {
+  if (!relPosix) return true;
+  const parts = relPosix.split('/');
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    if (matchers.names.has(parts[i])) return true;
+  }
+  for (const pref of matchers.prefixes) {
+    if (relPosix === pref || relPosix.startsWith(`${pref}/`)) return true;
+  }
+  return false;
+}
+
+function isDirExcluded(relDirPosix, dirName, matchers) {
+  if (matchers.names.has(dirName)) return true;
+  for (const pref of matchers.prefixes) {
+    if (relDirPosix === pref || relDirPosix.startsWith(`${pref}/`)) return true;
+  }
+  return false;
+}
+
+function listGitTrackedRepoFiles(canonicalRoot, matchers, limit) {
+  let res;
+  try {
+    res = spawnSync('git', ['ls-files', '-z'], {
+      cwd: canonicalRoot,
+      encoding: 'utf8',
+      shell: false,
+      timeout: 10000,
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch {
+    return null;
+  }
+  if (!res || res.error || res.status !== 0 || typeof res.stdout !== 'string' || !res.stdout) {
+    return null;
+  }
+
+  const rawEntries = res.stdout.split('\0').filter(Boolean);
+  if (rawEntries.length === 0) return null;
+
+  const candidates = [];
+  for (const rawRel of rawEntries) {
+    const rel = normalizeRepoRelPath(rawRel.replace(/\\/g, '/'));
+    if (!rel || isRelPathExcluded(rel, matchers)) continue;
+    const abs = path.join(canonicalRoot, ...rel.split('/'));
+    let st;
+    try {
+      st = fs.lstatSync(abs);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) continue;
+    const name = path.posix.basename(rel);
+    candidates.push({
+      abs,
+      rel,
+      name,
+      ext: path.posix.extname(name).toLowerCase(),
+      depth: rel.split('/').length - 1,
+    });
+  }
+  if (candidates.length === 0) return null;
+
+  // Shallowest files first (root manifests/Dockerfiles before deep trees), then lexicographic
+  candidates.sort((a, b) => (a.depth !== b.depth ? a.depth - b.depth : (a.rel < b.rel ? -1 : (a.rel > b.rel ? 1 : 0))));
+  return candidates.slice(0, limit).map(({ abs, rel, name, ext }) => ({ abs, rel, name, ext }));
+}
+
+function walkRepoFiles(repoRoot, limitOrOptions = MAX_SCAN_FILES) {
+  const opts = typeof limitOrOptions === 'object' && limitOrOptions !== null
+    ? limitOrOptions
+    : { limit: limitOrOptions };
+  const limit = Math.max(1, Number(opts.limit) || MAX_SCAN_FILES);
+  const useGitTracked = opts.useGitTracked !== false;
+  const matchers = buildExcludedDirMatchers(opts.excludeDirs);
+
   const canonicalRoot = fs.realpathSync(repoRoot);
+  if (useGitTracked) {
+    const tracked = listGitTrackedRepoFiles(canonicalRoot, matchers, limit);
+    if (tracked && tracked.length > 0) {
+      return { canonicalRoot, files: tracked, discoverySource: 'git-ls-files' };
+    }
+  }
+
+  // Breadth-first traversal so root manifests/Dockerfiles and top-level dirs are discovered before deep trees
   const files = [];
-  const stack = [canonicalRoot];
-  while (stack.length > 0 && files.length < limit) {
-    const dir = stack.pop();
+  const queue = [canonicalRoot];
+  let qIdx = 0;
+  while (qIdx < queue.length && files.length < limit) {
+    const dir = queue[qIdx++];
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -97,20 +209,27 @@ function walkRepoFiles(repoRoot, limit = MAX_SCAN_FILES) {
       continue;
     }
     entries.sort((a, b) => (a.name < b.name ? -1 : (a.name > b.name ? 1 : 0)));
+    const subdirs = [];
     for (const ent of entries) {
       if (files.length >= limit) break;
       const abs = path.join(dir, ent.name);
       if (ent.isSymbolicLink()) continue;
       if (ent.isDirectory()) {
-        if (SKIP_DIRS.has(ent.name)) continue;
-        stack.push(abs);
+        const relDir = normalizeRepoRelPath(path.relative(canonicalRoot, abs).replace(/\\/g, '/'));
+        if (isDirExcluded(relDir, ent.name, matchers)) continue;
+        subdirs.push(abs);
       } else if (ent.isFile()) {
-        const rel = normalizeRepoRelPath(path.relative(canonicalRoot, abs));
-        if (rel) files.push({ abs, rel, name: ent.name, ext: path.extname(ent.name).toLowerCase() });
+        const rel = normalizeRepoRelPath(path.relative(canonicalRoot, abs).replace(/\\/g, '/'));
+        if (rel && !isRelPathExcluded(rel, matchers)) {
+          files.push({ abs, rel, name: ent.name, ext: path.extname(ent.name).toLowerCase() });
+        }
       }
     }
+    for (const sub of subdirs) {
+      queue.push(sub);
+    }
   }
-  return { canonicalRoot, files };
+  return { canonicalRoot, files, discoverySource: 'fs-walk' };
 }
 
 function extractRoutesFromSource(text) {
@@ -257,7 +376,11 @@ function buildNucleiExcludeTags(profile) {
 }
 
 function analyzeRepoForTuning(repoRoot, options = {}) {
-  const { canonicalRoot, files } = walkRepoFiles(repoRoot, options.maxFiles || MAX_SCAN_FILES);
+  const { canonicalRoot, files } = walkRepoFiles(repoRoot, {
+    limit: options.maxFiles || MAX_SCAN_FILES,
+    excludeDirs: options.excludeDirs,
+    useGitTracked: options.useGitTracked,
+  });
   const peer = options.peer || readPeerContext(canonicalRoot);
   const attackSurface = options.attackSurface !== undefined
     ? options.attackSurface
@@ -318,6 +441,7 @@ function analyzeRepoForTuning(repoRoot, options = {}) {
     }
     if (LOCKFILE_NAMES.has(f.name)) lockfiles.push(f.rel);
     if (PACKAGE_MANIFEST_NAMES.has(f.name) || f.ext === '.csproj') packageManifests.push(f.rel);
+    if (f.name === 'Cargo.toml') languages.add('rust');
     if (/^\.env\.(?:example|sample|template)$/i.test(f.name)) {
       try {
         const envText = readRegularFileBounded(f.abs, 64 * 1024, f.rel, canonicalRoot);
@@ -402,6 +526,8 @@ function buildSemgrepCustomRulesYaml(profile) {
   const hasJava = profile.languages.includes('java') || profile.languages.includes('kotlin');
   const hasPhp = profile.languages.includes('php');
 
+  const p = (expr) => formatSemgrepPatternScalar(expr);
+
   if (hasJs) {
     rules.push(`  - id: tinfoil.js.route-command-injection
     languages: [javascript, typescript]
@@ -413,11 +539,11 @@ function buildSemgrepCustomRulesYaml(profile) {
       category: security
       tinfoil_tuned: true
     pattern-either:
-      - pattern: exec($CMD + $REQ.query.$P, ...)
-      - pattern: exec(\`...\${$REQ.query.$P}...\`, ...)
-      - pattern: exec($CMD + $REQ.body.$P, ...)
-      - pattern: execSync($CMD + $REQ.query.$P, ...)
-      - pattern: spawn($BIN, $ARGS, { ..., shell: true, ... })`);
+      - pattern: ${p('exec($CMD + $REQ.query.$P, ...)')}
+      - pattern: ${p('exec(`...${$REQ.query.$P}...`, ...)')}
+      - pattern: ${p('exec($CMD + $REQ.body.$P, ...)')}
+      - pattern: ${p('execSync($CMD + $REQ.query.$P, ...)')}
+      - pattern: ${p('spawn($BIN, $ARGS, { ..., shell: true, ... })')}`);
 
     rules.push(`  - id: tinfoil.js.route-sql-concat
     languages: [javascript, typescript]
@@ -429,9 +555,9 @@ function buildSemgrepCustomRulesYaml(profile) {
       category: security
       tinfoil_tuned: true
     pattern-either:
-      - pattern: $DB.query(\`...\${$X}...\`, ...)
-      - pattern: $DB.query($SQL + $X, ...)
-      - pattern: $DB.execute(\`...\${$X}...\`, ...)`);
+      - pattern: ${p('$DB.query(`...${$X}...`, ...)')}
+      - pattern: ${p('$DB.query($SQL + $X, ...)')}
+      - pattern: ${p('$DB.execute(`...${$X}...`, ...)')}`);
 
     rules.push(`  - id: tinfoil.js.reflected-html-response
     languages: [javascript, typescript]
@@ -443,8 +569,8 @@ function buildSemgrepCustomRulesYaml(profile) {
       category: security
       tinfoil_tuned: true
     pattern-either:
-      - pattern: res.send("..." + $X + "...")
-      - pattern: res.send(\`...\${$REQ.query.$P}...\`)`);
+      - pattern: ${p('res.send("..." + $X + "...")')}
+      - pattern: ${p('res.send(`...${$REQ.query.$P}...`)')}`);
 
     rules.push(`  - id: tinfoil.js.ssrf-user-controlled-url
     languages: [javascript, typescript]
@@ -456,9 +582,9 @@ function buildSemgrepCustomRulesYaml(profile) {
       category: security
       tinfoil_tuned: true
     pattern-either:
-      - pattern: fetch($REQ.query.$P, ...)
-      - pattern: fetch($REQ.body.$P, ...)
-      - pattern: axios.get($REQ.query.$P, ...)`);
+      - pattern: ${p('fetch($REQ.query.$P, ...)')}
+      - pattern: ${p('fetch($REQ.body.$P, ...)')}
+      - pattern: ${p('axios.get($REQ.query.$P, ...)')}`);
   }
 
   if (hasPy) {
@@ -472,10 +598,10 @@ function buildSemgrepCustomRulesYaml(profile) {
       category: security
       tinfoil_tuned: true
     pattern-either:
-      - pattern: subprocess.Popen(..., shell=True, ...)
-      - pattern: subprocess.run(..., shell=True, ...)
-      - pattern: subprocess.call(..., shell=True, ...)
-      - pattern: os.system(...)`);
+      - pattern: ${p('subprocess.Popen(..., shell=True, ...)')}
+      - pattern: ${p('subprocess.run(..., shell=True, ...)')}
+      - pattern: ${p('subprocess.call(..., shell=True, ...)')}
+      - pattern: ${p('os.system(...)')}`);
 
     rules.push(`  - id: tinfoil.python.sql-string-format
     languages: [python]
@@ -487,9 +613,9 @@ function buildSemgrepCustomRulesYaml(profile) {
       category: security
       tinfoil_tuned: true
     pattern-either:
-      - pattern: $CUR.execute(f"...", ...)
-      - pattern: $CUR.execute($Q % $X, ...)
-      - pattern: $CUR.execute($Q.format(...), ...)`);
+      - pattern: ${p('$CUR.execute(f"...", ...)')}
+      - pattern: ${p('$CUR.execute($Q % $X, ...)')}
+      - pattern: ${p('$CUR.execute($Q.format(...), ...)')}`);
   }
 
   if (hasGo) {
@@ -503,8 +629,8 @@ function buildSemgrepCustomRulesYaml(profile) {
       category: security
       tinfoil_tuned: true
     pattern-either:
-      - pattern: exec.Command("sh", "-c", $X)
-      - pattern: exec.Command("bash", "-c", $X)`);
+      - pattern: ${p('exec.Command("sh", "-c", $X)')}
+      - pattern: ${p('exec.Command("bash", "-c", $X)')}`);
   }
 
   if (hasRust) {
@@ -518,8 +644,8 @@ function buildSemgrepCustomRulesYaml(profile) {
       category: security
       tinfoil_tuned: true
     pattern-either:
-      - pattern: Command::new("sh").arg("-c").arg($X)
-      - pattern: Command::new("bash").arg("-c").arg($X)`);
+      - pattern: ${p('Command::new("sh").arg("-c").arg($X)')}
+      - pattern: ${p('Command::new("bash").arg("-c").arg($X)')}`);
   }
 
   if (hasJava) {
@@ -532,7 +658,7 @@ function buildSemgrepCustomRulesYaml(profile) {
       owasp: ["A03:2021"]
       category: security
       tinfoil_tuned: true
-    pattern: Runtime.getRuntime().exec(...)`);
+    pattern: ${p('Runtime.getRuntime().exec(...)')}`);
   }
 
   if (hasPhp) {
@@ -546,8 +672,8 @@ function buildSemgrepCustomRulesYaml(profile) {
       category: security
       tinfoil_tuned: true
     pattern-either:
-      - pattern: shell_exec($_GET[$K])
-      - pattern: system($_POST[$K])`);
+      - pattern: ${p('shell_exec($_GET[$K])')}
+      - pattern: ${p('system($_POST[$K])')}`);
   }
 
   if (rules.length === 0) {
@@ -560,7 +686,7 @@ function buildSemgrepCustomRulesYaml(profile) {
       owasp: ["A02:2021"]
       category: security
       tinfoil_tuned: true
-    pattern: "-----BEGIN PRIVATE KEY-----"`);
+    pattern: ${p('-----BEGIN PRIVATE KEY-----')}`);
   }
 
   return [
@@ -572,7 +698,26 @@ function buildSemgrepCustomRulesYaml(profile) {
   ].join('\n');
 }
 
+function buildGitleaksSafePathDirs(profile) {
+  const candidates = [
+    'security-audit',
+    '.security-audit',
+    '.local',
+    'tests',
+    'test',
+    '__tests__',
+    'fixtures',
+    'mocks',
+    'sources',
+    'eval-fixtures',
+  ];
+  const protectedFiles = Array.isArray(profile && profile.protectedFiles) ? profile.protectedFiles : [];
+  return candidates.filter((dir) => !protectedFiles.some((pf) => exclusionPatternMatchesFile(dir, pf)));
+}
+
 function buildGitleaksToml(profile) {
+  const allowDirs = buildGitleaksSafePathDirs(profile);
+  const pathPatterns = allowDirs.map((dir) => `  '''(^|/)${dir.replace(/\./g, '\\.')}/''',`);
   const lines = [
     '# TinFoil Source-Aware Gitleaks Configuration',
     'title = "TinFoil Source-Tuned Secret Scan"',
@@ -581,11 +726,9 @@ function buildGitleaksToml(profile) {
     'useDefault = true',
     '',
     '[allowlist]',
-    'description = "Exclude TinFoil audit output and test fixtures from secret-noise false positives"',
+    'description = "Exclude TinFoil audit output, synthetic tests, fixtures, and vendored reference trees from secret-noise false positives"',
     'paths = [',
-    '  \'\'\'(^|/)security-audit/\'\'\',',
-    '  \'\'\'(^|/)\\.security-audit/\'\'\',',
-    '  \'\'\'(^|/)(?:__tests__|fixtures|mocks)/\'\'\',',
+    ...pathPatterns,
     ']',
   ];
 
@@ -1039,6 +1182,7 @@ function buildCustomConfigsForProfile(profile, options = {}) {
   // 9. Gitleaks (custom rules + default extension)
   if (includeTool('gitleaks')) {
     const glToml = buildGitleaksToml(profile);
+    const glExclusions = buildGitleaksSafePathDirs(profile);
     register({
       toolId: 'gitleaks',
       kind: profile.customSecretEnvKeys.length > 0 ? 'custom-rule-module' : 'config',
@@ -1046,9 +1190,10 @@ function buildCustomConfigsForProfile(profile, options = {}) {
       content: glToml,
       rationale: profile.customSecretEnvKeys.length > 0
         ? `Extended Gitleaks default rules with ${Math.min(12, profile.customSecretEnvKeys.length)} custom secret detector(s) derived from repository env key names.`
-        : 'Extended Gitleaks default ruleset with allow-list exclusions for TinFoil audit output and test fixtures.',
+        : 'Extended Gitleaks default ruleset with allow-list exclusions for TinFoil audit output, tests, and fixtures.',
       appliedFlag: '-c <custom-configs/gitleaks.toml>',
       signals: profile.customSecretEnvKeys.slice(0, 8),
+      exclusions: glExclusions,
       runnerOptions: { configFile: 'gitleaks.toml' },
     });
   }
@@ -1547,12 +1692,14 @@ function generateCustomConfigs({
   targetUrl = null,
   codeqlDb = null,
   dockerfile = null,
+  excludeDirs = undefined,
   skipRustyGraphify = false,
   env = process.env,
 } = {}) {
   const profile = analyzeRepoForTuning(repoRoot, {
     attackSurface: attackSurface || undefined,
     outDir,
+    excludeDirs,
     skipRustyGraphify,
   });
 
@@ -1698,6 +1845,7 @@ module.exports = {
   generateCustomConfigs,
   loadExistingCustomConfigs,
   buildSemgrepCustomRulesYaml,
+  formatSemgrepPatternScalar,
   buildGitleaksToml,
   buildNucleiDefensiveTemplates,
   buildNucleiExcludeTags,

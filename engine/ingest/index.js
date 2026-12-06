@@ -50,7 +50,8 @@ function detectFormat(rawText, hint = '') {
     if (/"matches"\s*:\s*\[/.test(trimmed) && (/"descriptor"\s*:[\s\S]*"grype"/i.test(trimmed) || (/"vulnerability"\s*:/.test(trimmed) && /"artifact"\s*:/.test(trimmed)))) return 'sbom';
     if (/"commandline"\s*:.*ffuf|"config"\s*:.*"fuzz"/i.test(trimmed)) return 'ffuf';
     if (/"results"\s*:\s*\[/.test(trimmed) && /"words"\s*:/.test(trimmed) && /"status"\s*:/.test(trimmed)) return 'ffuf';
-    if (/"poc_type"\s*:|"inject_type"\s*:/.test(trimmed)) return 'dalfox';
+    if (/"poc_type"\s*:|"inject_type"\s*:|"dalfox_version"\s*:/.test(trimmed)) return 'dalfox';
+    if (/"findings"\s*:\s*\[/.test(trimmed) && /"meta"\s*:\s*\{/.test(trimmed) && !/"schemaVersion"\s*:/.test(trimmed)) return 'dalfox';
     if (/"event"\s*:\s*"(?:AfterExecution|BeforeExecution|Initialized|Finished)"/.test(trimmed)) return 'schemathesis';
     if (/"failures"\s*:\s*\[/.test(trimmed) && (/"endpoint"\s*:|"check"\s*:|"status_code"\s*:/.test(trimmed))) return 'schemathesis';
     if (/"vulnerabilities"\s*:\s*\{/.test(trimmed)) return 'wapiti';

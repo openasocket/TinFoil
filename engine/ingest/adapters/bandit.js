@@ -10,7 +10,7 @@ const {
 } = require('../common');
 const { sanitizeText } = require('../../../lib/censor');
 
-function ingestBanditJsonText(rawText) {
+function ingestBanditJsonText(rawText, options = {}) {
   const doc = parseBoundedJson(rawText, 'Bandit JSON');
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
     throw new Error('Invalid Bandit JSON: expected top-level object');
@@ -37,6 +37,7 @@ function ingestBanditJsonText(rawText) {
       verification: 'static-only',
       cwe: cweId ? [cweId] : [],
       file: item.filename || null,
+      repoRoot: options.repoRoot || null,
       line,
       summary: sanitizeText(
         `${issueText} (confidence: ${sanitizeText(item.issue_confidence || 'MEDIUM', 20)})`,

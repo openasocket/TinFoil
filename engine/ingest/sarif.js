@@ -8,6 +8,7 @@ const {
   buildCanonicalFinding,
   normalizeAdvisoryIds,
   normalizeCweList,
+  normalizeIngestFilePath,
   normalizePackageName,
   parseBoundedJson,
   parsePurlPackageName,
@@ -130,15 +131,24 @@ function extractCvssScore(bag) {
   return null;
 }
 
-function normalizeSarifUri(rawUri) {
+function normalizeSarifUri(rawUri, repoRoot = null, originalUriBaseIds = null, uriBaseId = '') {
   let s = String(rawUri || '').trim();
   if (!s) return { file: '', route: '' };
   if (/^https?:\/\//i.test(s)) return { file: '', route: s };
-  if (s.startsWith('file://')) {
-    // Strip file:// URI only if relative; never preserve absolute local paths
-    return { file: '', route: '' };
+  // Try normalizing directly (handles relative paths, file:// URIs, and absolute paths contained in repoRoot)
+  const direct = normalizeIngestFilePath(s, repoRoot);
+  if (direct) return { file: direct, route: '' };
+  // If SARIF specifies a uriBaseId (e.g. %SRCROOT%) and rawUri was relative/unrecognized, resolve against base URI
+  if (uriBaseId && originalUriBaseIds && typeof originalUriBaseIds === 'object') {
+    const baseEntry = originalUriBaseIds[uriBaseId];
+    const baseUri = baseEntry && typeof baseEntry.uri === 'string' ? baseEntry.uri.trim() : '';
+    if (baseUri && !/^https?:\/\//i.test(baseUri)) {
+      const joined = `${baseUri.replace(/\/+$/, '')}/${s.replace(/^\/+/, '')}`;
+      const fromBase = normalizeIngestFilePath(joined, repoRoot);
+      if (fromBase) return { file: fromBase, route: '' };
+    }
   }
-  return { file: s.replace(/^\.\//, ''), route: '' };
+  return { file: '', route: '' };
 }
 
 function ingestSarifText(rawText, options = {}) {
@@ -189,7 +199,12 @@ function ingestSarifText(rawText, options = {}) {
       const phys = loc0.physicalLocation || {};
       const artLoc = phys.artifactLocation || {};
       const region = phys.region || {};
-      const uriInfo = normalizeSarifUri(artLoc.uri || '');
+      const uriInfo = normalizeSarifUri(
+        artLoc.uri || '',
+        options.repoRoot || null,
+        run.originalUriBaseIds || null,
+        artLoc.uriBaseId || ''
+      );
 
       const isDastTool = DAST_TOOL_HINTS.test(toolName) || Boolean(uriInfo.route);
       const explicitVer = resProps.verification || (isDastTool ? 'dast-confirmed' : 'static-only');
@@ -236,6 +251,7 @@ function ingestSarifText(rawText, options = {}) {
         cwe,
         advisories,
         packageName,
+        repoRoot: options.repoRoot || null,
         cvssScore,
         severity: rawLevel,
         verification: explicitVer,

@@ -624,7 +624,7 @@ async function runCli(argv = process.argv.slice(2)) {
     const scannersRun = new Set();
     for (const file of opts.inputs) {
       const abs = path.isAbsolute(file) ? file : path.resolve(opts.repo, file);
-      const parsed = ingestFile(abs, { format: opts.format });
+      const parsed = ingestFile(abs, { format: opts.format, repoRoot: opts.repo });
       rawFindings.push(...parsed.findings);
       for (const t of parsed.tools || []) scannersRun.add(t);
     }
@@ -716,7 +716,7 @@ async function runCli(argv = process.argv.slice(2)) {
 
     for (const file of opts.inputs) {
       const abs = path.isAbsolute(file) ? file : path.resolve(opts.repo, file);
-      const parsed = ingestFile(abs, { format: opts.format });
+      const parsed = ingestFile(abs, { format: opts.format, repoRoot: opts.repo });
       ingested.push(parsed);
       freshRaw.push(...parsed.findings);
       if (Array.isArray(parsed.verifiedFixedIds)) verifiedFixedIds.push(...parsed.verifiedFixedIds);
@@ -916,7 +916,7 @@ async function runCli(argv = process.argv.slice(2)) {
       const rawFindings = [];
       const scannersRun = new Set();
       for (const item of producedInputs) {
-        const parsed = ingestFile(item.absPath, { format: item.format });
+        const parsed = ingestFile(item.absPath, { format: item.format, repoRoot: opts.repo });
         rawFindings.push(...parsed.findings);
         for (const t of parsed.tools || []) scannersRun.add(t);
       }

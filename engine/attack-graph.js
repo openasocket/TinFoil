@@ -64,7 +64,8 @@ function computeReachabilityFactor(reachability, { hasAttackGraph = true } = {})
 
 const SKIP_DIRS = new Set([
   '.git', 'node_modules', 'target', 'dist', 'build', 'out', 'coverage', '.next', '.nuxt',
-  '.venv', 'venv', '__pycache__', 'vendor', '.security-audit', 'security-audit',
+  '.venv', 'venv', '__pycache__', 'vendor', 'sources', 'eval-fixtures', '.local',
+  '.security-audit', 'security-audit',
   'rustygraphify-out', '.maestro', '.sloptimize', '.ai-audit', '.cache',
 ]);
 

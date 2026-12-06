@@ -7,9 +7,13 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const { execFileSync } = require('child_process');
 const {
   analyzeRepoForTuning,
+  buildGitleaksToml,
+  buildSemgrepCustomRulesYaml,
   detectAvailablePinnedMirrors,
+  formatSemgrepPatternScalar,
   generateCustomConfigs,
   loadExistingCustomConfigs,
   selectApplicableScanners,
@@ -561,4 +565,112 @@ test('assertSafeHeadlessChromeArgs() enforces --use-mock-keychain, --password-st
     () => assertSafeHeadlessChromeArgs('not-an-array'),
     (err) => err && err.code === 'CHROME_INVALID_ARGS'
   );
+});
+
+test('beta-fix #1: buildSemgrepCustomRulesYaml quotes patterns with ": " or "{/}" for valid PyYAML/Semgrep parsing', (t) => {
+  assert.equal(
+    formatSemgrepPatternScalar('spawn($BIN, $ARGS, { ..., shell: true, ... })'),
+    "'spawn($BIN, $ARGS, { ..., shell: true, ... })'"
+  );
+  const yaml = buildSemgrepCustomRulesYaml({
+    languages: ['javascript', 'typescript', 'python', 'go', 'rust', 'java', 'php'],
+    sinks: ['proc', 'sql', 'xss', 'ssrf'],
+  });
+  // Verify the shell: true pattern is single-quoted and no unquoted pattern line contains `: ` or `{`
+  assert.match(yaml, /- pattern: 'spawn\(\$BIN, \$ARGS, \{ \.\.\., shell: true, \.\.\. \}\)'/);
+  for (const line of yaml.split(/\r?\n/)) {
+    const m = line.match(/^\s*(?:-\s*)?pattern:\s+(.+)$/);
+    if (!m) continue;
+    const val = m[1].trim();
+    if (/:\s|[{}]/.test(val)) {
+      assert.ok(
+        (val.startsWith("'") && val.endsWith("'")) || (val.startsWith('"') && val.endsWith('"')),
+        `Semgrep pattern scalar containing YAML mapping/flow tokens must be quoted: ${line}`
+      );
+    }
+  }
+  // If python3 + PyYAML is available, parse the generated YAML directly
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tinfoil-semgrep-yaml-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const ruleFile = path.join(tmp, 'semgrep-custom-rules.yaml');
+  fs.writeFileSync(ruleFile, yaml, 'utf8');
+  try {
+    execFileSync('python3', ['-c', 'import sys, yaml; doc = yaml.safe_load(open(sys.argv[1])); assert isinstance(doc.get("rules"), list) and len(doc["rules"]) >= 5', ruleFile], {
+      stdio: 'pipe',
+    });
+  } catch (err) {
+    // Only skip PyYAML check if python3 or yaml module is unavailable; fail on actual YAML SyntaxError/ScannerError
+    const stderr = String((err && err.stderr) || '');
+    if (/yaml\.|ParserError|ScannerError|AssertionError/i.test(stderr)) {
+      assert.fail(`Generated Semgrep YAML failed PyYAML validation:\n${stderr}`);
+    }
+  }
+});
+
+test('beta-fix #3: analyzeRepoForTuning prefers git ls-files, skips untracked sources/ & excludeDirs, and detects Rust+TS monorepo accurately', (t) => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'tinfoil-monorepo-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+
+  // Create tracked Rust + TS monorepo files and root/control Dockerfiles
+  fs.mkdirSync(path.join(repo, 'control', 'crates', 'api', 'src'), { recursive: true });
+  fs.mkdirSync(path.join(repo, 'ui', 'src'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'Cargo.toml'), '[workspace]\nmembers = ["control/crates/api"]\n');
+  fs.writeFileSync(path.join(repo, 'control', 'crates', 'api', 'Cargo.toml'), '[package]\nname = "api"\nversion = "0.1.0"\n');
+  fs.writeFileSync(path.join(repo, 'control', 'crates', 'api', 'src', 'main.rs'), 'use axum::Router;\nfn main() {}\n');
+  fs.writeFileSync(path.join(repo, 'ui', 'src', 'app.ts'), 'export const app = "ok";\n');
+  fs.writeFileSync(path.join(repo, 'Dockerfile'), 'FROM rust:1.80-slim\nCOPY . /app\n');
+  fs.writeFileSync(path.join(repo, 'control', 'Dockerfile.api'), 'FROM debian:bookworm-slim\n');
+
+  execFileSync('git', ['init', '-q'], { cwd: repo });
+  execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: repo });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+  execFileSync('git', ['add', '.'], { cwd: repo });
+  execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init'], { cwd: repo });
+
+  // Populate untracked sources/ with >650 Python/Go/Dockerfile reference files that previously exhausted the 600-file cap
+  const refDir = path.join(repo, 'sources', 'zerosecurity');
+  fs.mkdirSync(refDir, { recursive: true });
+  fs.writeFileSync(path.join(refDir, 'Dockerfile'), 'FROM python:3.11\n');
+  fs.writeFileSync(path.join(refDir, 'go.mod'), 'module example.com/ref\n');
+  for (let i = 0; i < 650; i += 1) {
+    fs.writeFileSync(path.join(refDir, `ref_${i}.py`), 'import os\n');
+  }
+
+  const profile = analyzeRepoForTuning(repo, { skipRustyGraphify: true });
+  assert.ok(profile.languages.includes('rust'), 'must detect rust from Cargo.toml / *.rs');
+  assert.ok(profile.languages.includes('typescript'), 'must detect typescript');
+  assert.ok(!profile.languages.includes('python'), 'untracked sources/*.py must not pollute languages');
+  assert.ok(!profile.languages.includes('go'), 'untracked sources/go.mod must not pollute languages');
+  assert.deepEqual(profile.dockerfiles, ['Dockerfile', 'control/Dockerfile.api']);
+
+  const sel = selectApplicableScanners(profile, { includeDast: false });
+  assert.ok(!sel.applicableIds.includes('bandit'), 'bandit must not trigger on Rust+TS repo');
+  assert.ok(!sel.applicableIds.includes('gosec'), 'gosec must not trigger on Rust+TS repo');
+  assert.ok(sel.applicableIds.includes('hadolint'));
+
+  // Non-git directory honors explicit excludeDirs and built-in SKIP_DIRS (sources/, eval-fixtures/)
+  const nonGit = fs.mkdtempSync(path.join(os.tmpdir(), 'tinfoil-nongit-'));
+  t.after(() => fs.rmSync(nonGit, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(nonGit, 'custom-vendor'), { recursive: true });
+  fs.mkdirSync(path.join(nonGit, 'eval-fixtures'), { recursive: true });
+  fs.writeFileSync(path.join(nonGit, 'Cargo.toml'), '[package]\nname = "demo"\n');
+  fs.writeFileSync(path.join(nonGit, 'custom-vendor', 'ignored.py'), 'import subprocess\n');
+  fs.writeFileSync(path.join(nonGit, 'eval-fixtures', 'ignored.go'), 'package main\n');
+  const nonGitProfile = analyzeRepoForTuning(nonGit, { skipRustyGraphify: true, excludeDirs: ['custom-vendor/'] });
+  assert.deepEqual(nonGitProfile.languages, ['rust']);
+});
+
+test('beta-fix #4b: gitleaks.toml excludes **/tests/** and **/test/** while respecting anti-hiding protectedFiles', () => {
+  const toml = buildGitleaksToml({ customSecretEnvKeys: [], protectedFiles: [] });
+  assert.match(toml, /\(\^\|\/\)tests\//);
+  assert.match(toml, /\(\^\|\/\)test\//);
+  assert.match(toml, /\(\^\|\/\)sources\//);
+  assert.match(toml, /\(\^\|\/\)eval-fixtures\//);
+
+  // If a protected bridge/hotspot lives under tests/, anti-hiding must omit tests/ from allowlist
+  const protectedToml = buildGitleaksToml({
+    customSecretEnvKeys: [],
+    protectedFiles: ['control/crates/api/tests/bridge.rs'],
+  });
+  assert.doesNotMatch(protectedToml, /\(\^\|\/\)tests\//);
 });

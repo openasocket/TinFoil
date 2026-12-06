@@ -35,7 +35,7 @@ function buildDalfoxFinding({ verified, route, method, param, injectType, rawRef
 }
 
 function hasDalfoxFields(item) {
-  return Boolean(item && typeof item === 'object' && (item.data || item.url || item.param || item.type || item.poc_type));
+  return Boolean(item && typeof item === 'object' && (item.data || item.url || item.poc || item.param || item.type || item.poc_type));
 }
 
 function ingestDalfoxJsonText(rawText, options = {}) {
@@ -66,6 +66,8 @@ function ingestDalfoxJsonText(rawText, options = {}) {
     let items;
     if (Array.isArray(parsed)) {
       items = parsed;
+    } else if (Array.isArray(parsed.findings)) {
+      items = parsed.findings;
     } else if (Array.isArray(parsed.results)) {
       items = parsed.results;
     } else {
@@ -77,11 +79,12 @@ function ingestDalfoxJsonText(rawText, options = {}) {
       if (!hasDalfoxFields(item)) continue;
       const type = String(item.type || '').trim().toUpperCase();
       const verified = type === 'V' || String(item.poc_type || '').toLowerCase() === 'verified';
+      const route = item.data || item.url || item.poc || '';
       findings.push(buildDalfoxFinding({
         verified,
-        route: item.data || item.url || '',
+        route,
         method: item.method || 'GET',
-        param: item.param || '',
+        param: item.param || extractParamFromUrl(route),
         injectType: item.inject_type || 'context',
         rawRef: options.rawRef || '',
       }));

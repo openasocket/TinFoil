@@ -2,6 +2,9 @@
 // Canonical Finding Schema builder, bounded ingestion guards, and XXE-safe XML utilities.
 
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const url = require('url');
 const { assertJsonDepth, readRegularFileBounded } = require('../../lib/fs-safe');
 const { normalizeRepoRelPath, redactEvidence, sanitizeText } = require('../../lib/censor');
 
@@ -257,6 +260,59 @@ function computeFindingFingerprint({ file, route, cwe, sink, param, title }) {
     .digest('hex');
 }
 
+function normalizeIngestFilePath(rawPathOrUri, repoRoot = null) {
+  let s = String(rawPathOrUri || '').trim();
+  if (!s || s === '-') return '';
+  if (/^https?:\/\//i.test(s)) return '';
+
+  if (/^file:\/\//i.test(s)) {
+    try {
+      s = url.fileURLToPath(s);
+    } catch {
+      const stripped = s.replace(/^file:\/\/(?:localhost)?/i, '');
+      try { s = decodeURIComponent(stripped); } catch { s = stripped; }
+    }
+  } else if (/%[0-9a-fA-F]{2}/.test(s)) {
+    try { s = decodeURIComponent(s); } catch { /* keep raw */ }
+  }
+
+  if (!s.startsWith('\\\\')) {
+    const direct = normalizeRepoRelPath(s.replace(/\\/g, '/'));
+    if (direct) return direct;
+  }
+
+  const isAbs = path.isAbsolute(s) || /^[A-Za-z]:[\\/]/.test(s);
+  if (!isAbs || !repoRoot || typeof repoRoot !== 'string' || !repoRoot.trim()) {
+    return '';
+  }
+
+  const rootCandidates = [path.resolve(repoRoot)];
+  try {
+    if (fs.existsSync(repoRoot)) {
+      const realRoot = fs.realpathSync(repoRoot);
+      if (!rootCandidates.includes(realRoot)) rootCandidates.push(realRoot);
+    }
+  } catch { /* ignore */ }
+
+  const targetCandidates = [path.resolve(s)];
+  try {
+    if (fs.existsSync(s)) {
+      const realTarget = fs.realpathSync(s);
+      if (!targetCandidates.includes(realTarget)) targetCandidates.push(realTarget);
+    }
+  } catch { /* ignore */ }
+
+  for (const rootBase of rootCandidates) {
+    for (const targetAbs of targetCandidates) {
+      const rel = path.relative(rootBase, targetAbs);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+      const norm = normalizeRepoRelPath(rel.split(path.sep).join('/'));
+      if (norm) return norm;
+    }
+  }
+  return '';
+}
+
 function buildCanonicalFinding(raw = {}) {
   const cwe = normalizeCweList(raw.cwe);
   const owaspRaw = Array.isArray(raw.owasp) ? raw.owasp.map((x) => sanitizeText(x, 80)).filter(Boolean) : [];
@@ -271,7 +327,7 @@ function buildCanonicalFinding(raw = {}) {
     : defaultCvssForSeverity(severity);
 
   const loc = raw.location && typeof raw.location === 'object' ? raw.location : {};
-  const file = normalizeRepoRelPath(loc.file || raw.file || '');
+  const file = normalizeIngestFilePath(loc.file || raw.file || '', raw.repoRoot || null);
   const line = Math.max(0, Math.floor(Number(loc.line ?? raw.line) || 0));
   const endLine = Math.max(line, Math.floor(Number(loc.endLine ?? raw.endLine) || line));
   const route = sanitizeText(redactEvidence(normalizeRoutePath(loc.route || raw.route || raw.url || '')).text, 200);
@@ -603,6 +659,7 @@ module.exports = {
   inferOwaspFromCwe,
   inferSinkFromCwe,
   normalizeRoutePath,
+  normalizeIngestFilePath,
   computeFindingFingerprint,
   buildCanonicalFinding,
   assertBoundedText,
