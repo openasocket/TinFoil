@@ -48,11 +48,16 @@ const REQUIRED_HEADLESS_CHROME_FLAGS = Object.freeze([
 ]);
 const LOOPBACK_CDP_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
-// Forbidden Nuclei template protocol/execution blocks (YAML top-level or list-item keys, quoted or unquoted)
-const NUCLEI_FORBIDDEN_PROTOCOL_RE = /^\s*(?:-\s*)?['"]?(?:code|headless|javascript|file|websocket|dns|network|whois|ssl|workflows)['"]?\s*:/im;
-const NUCLEI_FORBIDDEN_INTERACTSH_RE = /\{\{\s*interactsh-url\s*\}\}|\binteractsh\b|\boast\.(?:pro|live|site|online|fun|me)\b/i;
-// Hardcoded non-{{BaseURL}} URL in a Nuclei path/raw line (strict host termination so localhost.evil.com / localhost@evil.com cannot bypass)
-const NUCLEI_PATH_EXTERNAL_URL_RE = /^\s*-\s*['"]?https?:\/\/(?!127\.0\.0\.1(?::\d+)?(?:\/|$|['"\s])|localhost(?::\d+)?(?:\/|$|['"\s])|\[::1\](?::\d+)?(?:\/|$|['"\s]))/im;
+// Forbidden Nuclei template protocol/execution blocks (block keys, flow-mapping keys, explicit `?` keys, quoted/escaped keys)
+const NUCLEI_FORBIDDEN_PROTOCOL_RE = /(?:^|[{\[,])\s*(?:-\s*|\?\s*)?['"]?(?:code|headless|javascript|file|websocket|dns|network|tcp|whois|ssl|workflows)['"]?\s*:/im;
+const NUCLEI_FORBIDDEN_EXPLICIT_OR_ESCAPED_KEY_RE = /(?:^\s*\?\s+|(?:^|[{\[,])\s*(?:-\s*|\?\s*)?"[^"\r\n]*\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})[^"\r\n]*"\s*:)/im;
+const NUCLEI_FORBIDDEN_INTERACTSH_RE = /\{\{\s*interactsh-url\s*\}\}|interactsh|\boast\.(?:pro|live|site|online|fun|me)\b/i;
+// Hardcoded non-{{BaseURL}} URL in a Nuclei path/raw line (block items, flow arrays, raw request lines; strict host termination)
+const NUCLEI_EXTERNAL_URL_TAIL = 'https?:\\/\\/(?!127\\.0\\.0\\.1(?::\\d+)?(?:\\/|$|[\'"\\s,\\]\\}])|localhost(?::\\d+)?(?:\\/|$|[\'"\\s,\\]\\}])|\\[::1\\](?::\\d+)?(?:\\/|$|[\'"\\s,\\]\\}]))';
+const NUCLEI_PATH_EXTERNAL_URL_RE = new RegExp(
+  `(?:^\\s*-\\s*['"]?${NUCLEI_EXTERNAL_URL_TAIL}|(?:^|[{\\[,])\\s*['"]?path['"]?\\s*:[^\\r\\n]*${NUCLEI_EXTERNAL_URL_TAIL}|^\\s*['"]${NUCLEI_EXTERNAL_URL_TAIL}|^\\s*(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)\\s+${NUCLEI_EXTERNAL_URL_TAIL})`,
+  'im'
+);
 
 // Forbidden command/script execution directives in generated configs
 const GENERAL_EXEC_DIRECTIVE_RE = /^\s*(?:-\s*)?['"]?(?:post[-_]?command|pre[-_]?command|exec[-_]?command|on[-_]?match[-_]?exec|shell[-_]?command|script[-_]?hook)['"]?\s*[:=]/im;
@@ -154,8 +159,8 @@ function validateGeneratedConfig(toolId, content, options = {}) {
   }
 
   if (tool === 'nuclei') {
-    if (NUCLEI_FORBIDDEN_PROTOCOL_RE.test(text)) {
-      const m = text.match(NUCLEI_FORBIDDEN_PROTOCOL_RE);
+    if (NUCLEI_FORBIDDEN_PROTOCOL_RE.test(text) || NUCLEI_FORBIDDEN_EXPLICIT_OR_ESCAPED_KEY_RE.test(text)) {
+      const m = text.match(NUCLEI_FORBIDDEN_PROTOCOL_RE) || text.match(NUCLEI_FORBIDDEN_EXPLICIT_OR_ESCAPED_KEY_RE);
       const err = new Error(`Nuclei template blocked: forbidden non-HTTP protocol/execution directive "${m[0].trim()}"`);
       err.code = 'NUCLEI_FORBIDDEN_PROTOCOL';
       throw err;
@@ -460,6 +465,13 @@ function validatePinnedMirrorDir(toolId, dirPath, env = process.env, options = {
   };
 }
 
+function normalizeChromeSwitch(arg) {
+  const trimmed = String(arg || '').trim();
+  if (trimmed.startsWith('--')) return trimmed.slice(2).toLowerCase();
+  if (trimmed.startsWith('-') || trimmed.startsWith('/')) return trimmed.slice(1).toLowerCase();
+  return null;
+}
+
 function assertSafeHeadlessChromeArgs(args) {
   if (!Array.isArray(args)) {
     const err = new Error('Invalid headless Chrome/CDP launch arguments: expected an argument array');
@@ -467,7 +479,6 @@ function assertSafeHeadlessChromeArgs(args) {
     throw err;
   }
 
-  const normalized = [];
   for (let i = 0; i < args.length; i += 1) {
     const item = args[i];
     if (typeof item !== 'string' || item.includes('\0')) {
@@ -475,11 +486,15 @@ function assertSafeHeadlessChromeArgs(args) {
       err.code = 'CHROME_INVALID_ARGS';
       throw err;
     }
-    normalized.push(item.trim());
   }
 
-  const hasMockKeychain = normalized.includes('--use-mock-keychain');
-  const hasBasicPasswordStore = normalized.includes('--password-store=basic');
+  // Chromium stops parsing switches at the first exact `--` option terminator.
+  const terminatorIdx = args.indexOf('--');
+  const activeArgs = terminatorIdx >= 0 ? args.slice(0, terminatorIdx) : args;
+
+  // Required flags must appear verbatim (no leading/trailing whitespace) before `--`.
+  const hasMockKeychain = activeArgs.includes('--use-mock-keychain');
+  const hasBasicPasswordStore = activeArgs.includes('--password-store=basic');
 
   const missingFlags = [];
   if (!hasMockKeychain) missingFlags.push('--use-mock-keychain');
@@ -494,18 +509,32 @@ function assertSafeHeadlessChromeArgs(args) {
     throw err;
   }
 
-  for (let i = 0; i < normalized.length; i += 1) {
-    const flag = normalized[i];
-    const lower = flag.toLowerCase();
-    if (lower.startsWith('--password-store=') && flag !== '--password-store=basic') {
+  for (let i = 0; i < activeArgs.length; i += 1) {
+    const flag = activeArgs[i];
+    const sw = normalizeChromeSwitch(flag);
+    if (!sw) continue;
+
+    if (
+      sw === 'no-use-mock-keychain'
+      || sw.startsWith('no-use-mock-keychain=')
+      || sw.startsWith('use-mock-keychain=')
+    ) {
+      const err = new Error(
+        `Unsafe headless Chrome/CDP launch flags blocked: conflicting "${flag}" overrides --use-mock-keychain`
+      );
+      err.code = 'CHROME_UNSAFE_HEADLESS_ARGS';
+      throw err;
+    }
+
+    if (sw.startsWith('password-store=') && sw !== 'password-store=basic') {
       const err = new Error(
         `Unsafe headless Chrome/CDP launch flags blocked: conflicting "${flag}" overrides --password-store=basic`
       );
       err.code = 'CHROME_UNSAFE_HEADLESS_ARGS';
       throw err;
     }
-    if (lower === '--password-store') {
-      const next = normalized[i + 1];
+    if (sw === 'password-store') {
+      const next = activeArgs[i + 1];
       if (!next || next !== 'basic') {
         const err = new Error(
           'Unsafe headless Chrome/CDP launch flags blocked: conflicting --password-store overrides --password-store=basic'
@@ -514,8 +543,8 @@ function assertSafeHeadlessChromeArgs(args) {
         throw err;
       }
     }
-    if (lower.startsWith('--remote-debugging-address=')) {
-      const host = flag.slice('--remote-debugging-address='.length).trim().toLowerCase();
+    if (sw.startsWith('remote-debugging-address=')) {
+      const host = sw.slice('remote-debugging-address='.length).trim();
       if (!LOOPBACK_CDP_HOSTS.has(host)) {
         const err = new Error(
           `Unsafe headless Chrome/CDP bind address blocked: "${host}" is not loopback`
@@ -523,8 +552,8 @@ function assertSafeHeadlessChromeArgs(args) {
         err.code = 'CHROME_UNSAFE_CDP_BIND';
         throw err;
       }
-    } else if (lower === '--remote-debugging-address') {
-      const host = String(normalized[i + 1] || '').trim().toLowerCase();
+    } else if (sw === 'remote-debugging-address') {
+      const host = String(activeArgs[i + 1] || '').trim().toLowerCase();
       if (!LOOPBACK_CDP_HOSTS.has(host)) {
         const err = new Error(
           `Unsafe headless Chrome/CDP bind address blocked: "${host || '<missing>'}" is not loopback`

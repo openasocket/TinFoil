@@ -420,12 +420,23 @@ function scrubChildEnv(env = process.env) {
   return clean;
 }
 
+function getEnvCaseInsensitive(env, name) {
+  if (!env || typeof env !== 'object') return undefined;
+  if (Object.prototype.hasOwnProperty.call(env, name)) return env[name];
+  const upper = String(name || '').toUpperCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toUpperCase() === upper) return v;
+  }
+  return undefined;
+}
+
 function findExecutable(binName, env = process.env, options = {}) {
   const platform = options.platform || process.platform;
   const isWin = platform === 'win32';
   const home = getHomeDir(env);
   const pathSep = isWin ? ';' : ':';
-  const rawDirs = String((env && env.PATH) || '').split(pathSep).filter(Boolean);
+  const rawPathVal = getEnvCaseInsensitive(env, 'PATH');
+  const rawDirs = String(rawPathVal || '').split(pathSep).filter(Boolean);
   const extraDirs = options.includeDefaultDirs === false
     ? []
     : (isWin
@@ -443,7 +454,7 @@ function findExecutable(binName, env = process.env, options = {}) {
         '/Applications/ZAP.app/Contents/Java',
       ]);
   const dirs = [...new Set([...rawDirs, ...extraDirs])];
-  const exts = isWin ? filterWindowsPathext(env && env.PATHEXT) : [''];
+  const exts = isWin ? filterWindowsPathext(getEnvCaseInsensitive(env, 'PATHEXT')) : [''];
 
   for (const dir of dirs) {
     for (const ext of exts) {
@@ -477,9 +488,11 @@ function detectPackageManagers(env = process.env, options = {}) {
 function detectScannerBinary(toolId, env = process.env, options = {}) {
   const spec = SCANNER_CATALOG[toolId];
   if (!spec) return null;
+  const targetPlatform = options.platform || process.platform;
+  const sameHostPlatform = targetPlatform === process.platform;
   for (const bin of spec.binaries) {
     if (toolId === 'schemathesis' && bin === 'st') continue;
-    const found = findExecutable(bin, env, options) || findBinary(bin, env, options);
+    const found = findExecutable(bin, env, options) || (sameHostPlatform ? findBinary(bin, env, options) : null);
     if (found) return found;
   }
   return null;
@@ -877,13 +890,16 @@ function resolveWindowsSafeInvocation(binary, args, env = process.env, options =
   }
   // Prefer sibling .ps1 executed directly by pwsh/powershell (shell: false, avoids cmd.exe /c & CVE-2024-27980 EINVAL)
   const siblingPs1 = binary.slice(0, -4) + '.ps1';
-  if (fs.existsSync(siblingPs1)) {
-    const pwsh = findExecutable('pwsh', env, { platform }) || findExecutable('powershell', env, { platform }) || 'powershell.exe';
-    return {
-      binary: pwsh,
-      args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', siblingPs1, ...args],
-    };
-  }
+  try {
+    const st = fs.lstatSync(siblingPs1);
+    if (st.isFile() && !st.isSymbolicLink()) {
+      const pwsh = findExecutable('pwsh', env, { platform }) || findExecutable('powershell', env, { platform }) || 'powershell.exe';
+      return {
+        binary: pwsh,
+        args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', siblingPs1, ...args],
+      };
+    }
+  } catch { /* no regular sibling .ps1 */ }
   return { binary, args };
 }
 
@@ -1172,7 +1188,7 @@ function formatJsonReport(report, options = {}) {
   out = `${JSON.stringify(slim)}\n`;
   if (byteLen(out) <= maxBytes) return out;
 
-  // Step 3: Defensive hard-cap trim preserving summary & datasetSync
+  // Step 3: Defensive hard-cap trim preserving summary & datasetSync within maxBytes
   slim.truncated = true;
   while (slim.results.length > 0 && byteLen(`${JSON.stringify(slim)}\n`) > maxBytes) {
     slim.results.pop();
@@ -1182,7 +1198,52 @@ function formatJsonReport(report, options = {}) {
       slim.datasetSync.notChecked.pop();
     }
   }
-  return `${JSON.stringify(slim)}\n`;
+  if (slim.datasetSync && byteLen(`${JSON.stringify(slim)}\n`) > maxBytes) {
+    if (typeof slim.datasetSync.crewBinary === 'string' && slim.datasetSync.crewBinary.length > 64) {
+      slim.datasetSync.crewBinary = path.basename(slim.datasetSync.crewBinary);
+    }
+    if (Array.isArray(slim.datasetSync.results)) {
+      slim.datasetSync.results = slim.datasetSync.results.map((r) => ({
+        id: r.id,
+        action: r.action,
+        status: r.status,
+        ok: r.ok,
+        ...(Array.isArray(r.args) ? { args: r.args } : {}),
+        ...(r.mirrorStatus ? { mirrorStatus: r.mirrorStatus } : {}),
+        ...(r.errorCode ? { errorCode: r.errorCode } : {}),
+      }));
+      while (slim.datasetSync.results.length > 0 && byteLen(`${JSON.stringify(slim)}\n`) > maxBytes) {
+        slim.datasetSync.results.pop();
+      }
+    }
+  }
+  if (slim.datasetSync && byteLen(`${JSON.stringify(slim)}\n`) > maxBytes) {
+    slim.datasetSync = {
+      enabled: slim.datasetSync.enabled,
+      enclave: slim.datasetSync.enclave,
+      ok: slim.datasetSync.ok,
+      summary: slim.datasetSync.summary,
+      truncated: true,
+    };
+  }
+  out = `${JSON.stringify(slim)}\n`;
+  if (byteLen(out) <= maxBytes) return out;
+
+  // Step 4: Guaranteed minimal fallback strictly <= maxBytes
+  const minimal = {
+    platform: slim.platform,
+    dryRun: slim.dryRun,
+    enclave: slim.enclave,
+    summary: slim.summary,
+    ...(slim.datasetSync ? { datasetSyncOk: slim.datasetSync.ok } : {}),
+    truncated: true,
+  };
+  out = `${JSON.stringify(minimal)}\n`;
+  if (byteLen(out) <= maxBytes) return out;
+
+  const tiny = { truncated: true, ok: Boolean(report.summary && report.summary.failed === 0 && (!report.datasetSync || report.datasetSync.ok)) };
+  out = `${JSON.stringify(tiny)}\n`;
+  return byteLen(out) <= maxBytes ? out : '{}\n';
 }
 
 function parseCliArgs(argv = []) {
@@ -1373,7 +1434,11 @@ function main(argv = process.argv.slice(2)) {
   }
 
   const dsFailed = report.datasetSync ? report.datasetSync.summary.failed : 0;
-  if (!opts.dryRun && (report.summary.failed > 0 || dsFailed > 0)) {
+  const dsIntegrityBad = Boolean(
+    report.datasetSync
+    && (report.datasetSync.ok === false || (Array.isArray(report.datasetSync.tampered) && report.datasetSync.tampered.length > 0))
+  );
+  if (!opts.dryRun && (report.summary.failed > 0 || dsFailed > 0 || dsIntegrityBad)) {
     process.exit(1);
   }
 }
