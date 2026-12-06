@@ -1215,3 +1215,110 @@ test('RT-15 & RT-18: JSON null / null vulnerabilities never throw TypeError, and
   assert.equal(rZap.findings[0].severity, 'high');
   assert.equal(rZap.findings[1].severity, 'info');
 });
+
+test('beta-fix #2: detectFormat & dalfox adapter support Dalfox v3.3.0 JSON envelope (empty and populated findings[])', () => {
+  const emptyV33 = JSON.stringify({
+    findings: [],
+    meta: {
+      dalfox_version: '3.3.0',
+      target: 'http://127.0.0.1:3000/search',
+      duration: '1.2s',
+    },
+  });
+  assert.equal(detectFormat(emptyV33), 'dalfox');
+  const rEmpty = ingestText(emptyV33);
+  assert.equal(rEmpty.format, 'dalfox-json');
+  assert.deepEqual(rEmpty.tools, ['dalfox']);
+  assert.equal(rEmpty.findings.length, 0);
+
+  const populatedV33 = JSON.stringify({
+    findings: [
+      {
+        type: 'V',
+        inject_type: 'inHTML-none',
+        poc_type: 'plain',
+        method: 'GET',
+        data: 'http://127.0.0.1:3000/search?q=<svg/onload=alert(1)>',
+        param: 'q',
+      },
+      {
+        type: 'R',
+        method: 'GET',
+        url: 'http://127.0.0.1:3000/items?filter=test',
+      },
+    ],
+    meta: { dalfox_version: '3.3.0' },
+  });
+  assert.equal(detectFormat(populatedV33), 'dalfox');
+  const rPop = ingestText(populatedV33);
+  assert.equal(rPop.format, 'dalfox-json');
+  assert.equal(rPop.findings.length, 2);
+  assert.equal(rPop.findings[0].verification, 'dast-confirmed');
+  assert.equal(rPop.findings[0].location.route, '/search');
+  assert.equal(rPop.findings[0].location.param, 'q');
+  assert.equal(rPop.findings[1].verification, 'unconfirmed');
+  assert.equal(rPop.findings[1].location.param, 'filter');
+});
+
+test('beta-fix #4a: hadolint SARIF and trufflehog JSONL preserve repo-relative location.file while dropping out-of-repo absolute paths', (t) => {
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tinfoil-paths-')));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(repo, 'control', 'src'), { recursive: true });
+  const rootDf = path.join(repo, 'Dockerfile');
+  const ctrlDf = path.join(repo, 'control', 'Dockerfile.api');
+  const authRs = path.join(repo, 'control', 'src', 'auth.rs');
+  fs.writeFileSync(rootDf, 'FROM ubuntu:latest\n');
+  fs.writeFileSync(ctrlDf, 'FROM debian:latest\n');
+  fs.writeFileSync(authRs, 'const K: &str = "fake";\n');
+
+  const hadolintSarif = JSON.stringify({
+    version: '2.1.0',
+    runs: [{
+      tool: { driver: { name: 'Hadolint', rules: [] } },
+      results: [
+        {
+          ruleId: 'DL3007',
+          level: 'warning',
+          message: { text: 'Pin latest tag' },
+          locations: [{ physicalLocation: { artifactLocation: { uri: `file://${rootDf}` }, region: { startLine: 1 } } }],
+        },
+        {
+          ruleId: 'DL3002',
+          level: 'error',
+          message: { text: 'Last USER should not be root' },
+          locations: [{ physicalLocation: { artifactLocation: { uri: ctrlDf }, region: { startLine: 1 } } }],
+        },
+        {
+          ruleId: 'DL3009',
+          level: 'note',
+          message: { text: 'Outside repo file must stay stripped (RT-GATE-01)' },
+          locations: [{ physicalLocation: { artifactLocation: { uri: '/etc/passwd' }, region: { startLine: 1 } } }],
+        },
+      ],
+    }],
+  });
+  const rHado = ingestText(hadolintSarif, { repoRoot: repo });
+  assert.equal(rHado.findings.length, 3);
+  assert.equal(rHado.findings[0].location.file, 'Dockerfile');
+  assert.equal(rHado.findings[1].location.file, 'control/Dockerfile.api');
+  assert.equal(rHado.findings[2].location.file, '');
+
+  const trufflehogJsonl = [
+    JSON.stringify({
+      DetectorName: 'AWS',
+      Verified: false,
+      SourceMetadata: { Data: { Filesystem: { file: authRs, line: 1 } } },
+    }),
+    JSON.stringify({
+      DetectorName: 'Github',
+      Verified: false,
+      SourceMetadata: { Data: { Filesystem: { file: '/outside/host/secret.env', line: 4 } } },
+    }),
+  ].join('\n');
+  const rTh = ingestText(trufflehogJsonl, { repoRoot: repo });
+  assert.equal(rTh.findings.length, 2);
+  assert.equal(rTh.findings[0].location.file, 'control/src/auth.rs');
+  assert.equal(rTh.findings[0].location.line, 1);
+  assert.ok(!rTh.findings[0].evidence.summary.includes(repo), 'summary must not leak absolute local repo path');
+  assert.equal(rTh.findings[1].location.file, '');
+});

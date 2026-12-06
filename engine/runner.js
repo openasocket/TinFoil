@@ -524,6 +524,85 @@ function findSqlmapOutputFile(outDir, targetUrl) {
   return null;
 }
 
+function isNonEmptyRegularFile(filePath) {
+  try {
+    const st = fs.lstatSync(filePath);
+    return !st.isSymbolicLink() && st.isFile() && st.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+function detectScannerDbCache(toolId, env = process.env, platform = process.platform) {
+  const safeEnv = env || process.env;
+  let home = '';
+  try { home = getHomeDir(safeEnv); } catch { home = ''; }
+
+  if (toolId === 'trivy') {
+    const dirs = [];
+    if (typeof safeEnv.TRIVY_CACHE_DIR === 'string' && safeEnv.TRIVY_CACHE_DIR.trim()) {
+      dirs.push(safeEnv.TRIVY_CACHE_DIR.trim());
+    }
+    if (home) {
+      if (platform === 'darwin') {
+        dirs.push(path.join(home, 'Library', 'Caches', 'trivy'));
+      } else if (platform === 'win32') {
+        const localAppData = (typeof safeEnv.LOCALAPPDATA === 'string' && safeEnv.LOCALAPPDATA.trim())
+          || path.join(home, 'AppData', 'Local');
+        dirs.push(path.join(localAppData, 'trivy'));
+      } else {
+        const xdg = (typeof safeEnv.XDG_CACHE_HOME === 'string' && safeEnv.XDG_CACHE_HOME.trim())
+          || path.join(home, '.cache');
+        dirs.push(path.join(xdg, 'trivy'));
+      }
+    }
+    for (const dir of dirs) {
+      if (isNonEmptyRegularFile(path.join(dir, 'db', 'trivy.db'))) {
+        return { toolId: 'trivy', initialized: true, warmCommand: 'trivy image --download-db-only' };
+      }
+    }
+    return { toolId: 'trivy', initialized: false, warmCommand: 'trivy image --download-db-only' };
+  }
+
+  if (toolId === 'grype') {
+    const dirs = [];
+    if (typeof safeEnv.GRYPE_DB_CACHE_DIR === 'string' && safeEnv.GRYPE_DB_CACHE_DIR.trim()) {
+      dirs.push(safeEnv.GRYPE_DB_CACHE_DIR.trim());
+    }
+    if (home) {
+      if (platform === 'darwin') {
+        dirs.push(path.join(home, 'Library', 'Caches', 'grype', 'db'));
+      } else if (platform === 'win32') {
+        const localAppData = (typeof safeEnv.LOCALAPPDATA === 'string' && safeEnv.LOCALAPPDATA.trim())
+          || path.join(home, 'AppData', 'Local');
+        dirs.push(path.join(localAppData, 'grype', 'db'));
+      } else {
+        const xdg = (typeof safeEnv.XDG_CACHE_HOME === 'string' && safeEnv.XDG_CACHE_HOME.trim())
+          || path.join(home, '.cache');
+        dirs.push(path.join(xdg, 'grype', 'db'));
+      }
+    }
+    for (const dir of dirs) {
+      if (isNonEmptyRegularFile(path.join(dir, 'vulnerability.db'))) {
+        return { toolId: 'grype', initialized: true, warmCommand: 'grype db update' };
+      }
+      try {
+        const st = fs.lstatSync(dir);
+        if (!st.isSymbolicLink() && st.isDirectory()) {
+          for (const ent of fs.readdirSync(dir)) {
+            if (isNonEmptyRegularFile(path.join(dir, ent, 'vulnerability.db'))) {
+              return { toolId: 'grype', initialized: true, warmCommand: 'grype db update' };
+            }
+          }
+        }
+      } catch { /* next */ }
+    }
+    return { toolId: 'grype', initialized: false, warmCommand: 'grype db update' };
+  }
+
+  return null;
+}
+
 const ALLOWED_FINDING_EXIT_CODES = Object.freeze({
   gitleaks: new Set([1]),
   bandit: new Set([1]),
@@ -652,6 +731,10 @@ async function runScanner({
     }
     : baseChildEnv;
 
+  const dbCacheBefore = (toolId === 'trivy' || toolId === 'grype')
+    ? detectScannerDbCache(toolId, childEnv)
+    : null;
+
   const res = runCommand(toolInfo.binary, args, {
     cwd: repoRoot,
     env: childEnv,
@@ -665,12 +748,21 @@ async function runScanner({
     const outDir = path.dirname(outFile);
     if (spec.writesToStdout && typeof res.stdout === 'string' && res.stdout.trim()) {
       writeAtomicNoFollow(outFile, res.stdout, `${toolId} stdout capture`, 0o600, outDir);
-    } else if (toolId === 'checkov' && !fs.existsSync(outFile)) {
+    } else if (toolId === 'checkov') {
       const checkovSarif = resolveContainedPath(outDir, 'results_sarif.sarif', 'checkov sarif capture').absPath;
       const checkovStat = assertNotSymlinkIfExists(checkovSarif, 'checkov sarif capture');
       if (checkovStat && checkovStat.isFile()) {
-        const sarifText = readRegularFileBounded(checkovSarif, MAX_RAW_CAPTURE_BYTES, 'checkov sarif capture', outDir);
-        writeAtomicNoFollow(outFile, sarifText, 'checkov sarif capture', 0o600, outDir);
+        if (!fs.existsSync(outFile)) {
+          const sarifText = readRegularFileBounded(checkovSarif, MAX_RAW_CAPTURE_BYTES, 'checkov sarif capture', outDir);
+          writeAtomicNoFollow(outFile, sarifText, 'checkov sarif capture', 0o600, outDir);
+        }
+        // Unlink Checkov's default 0644 results_sarif.sarif after atomic 0600 capture so Tier 2 stays strictly 0600
+        if (path.resolve(checkovSarif) !== path.resolve(outFile)) {
+          try {
+            const postStat = assertNotSymlinkIfExists(checkovSarif, 'checkov sarif cleanup');
+            if (postStat && postStat.isFile()) fs.unlinkSync(checkovSarif);
+          } catch { /* best-effort cleanup */ }
+        }
       }
     } else if (toolId === 'sqlmap' && !fs.existsSync(outFile) && auth && auth.targetUrl) {
       const sqlmapOut = findSqlmapOutputFile(outDir, auth.targetUrl);
@@ -691,9 +783,24 @@ async function runScanner({
   const allowedCodes = ALLOWED_FINDING_EXIT_CODES[toolId];
   const allowedFindingExit = Boolean(allowedCodes && allowedCodes.has(res.status));
   const outFileExists = Boolean(outFile && fs.existsSync(outFile));
+  const ok = !res.error && (res.status === 0 || allowedFindingExit);
+
+  let reason = null;
+  let errorMsg = res.error;
+  let dbCacheUninitialized = false;
+  if (
+    dbCacheBefore &&
+    !dbCacheBefore.initialized &&
+    !ok &&
+    (res.timedOut || /database|trivy\.db|vulnerability\.db|failed to download|db.*does not exist/i.test(`${res.stderr || ''} ${res.error || ''}`))
+  ) {
+    dbCacheUninitialized = true;
+    reason = `DB cache uninitialized for ${toolId} (${res.timedOut ? 'first-run DB download timed out' : 'vulnerability DB missing'}). Pre-warm with: node scripts/install-tools.js --datasets --warm-db (or \`${dbCacheBefore.warmCommand}\`)`;
+    errorMsg = res.error ? `${res.error} (${reason})` : reason;
+  }
 
   return {
-    ok: !res.error && (res.status === 0 || allowedFindingExit),
+    ok,
     skipped: false,
     toolId,
     format: spec.format,
@@ -703,7 +810,9 @@ async function runScanner({
     status: res.status,
     signal: res.signal,
     timedOut: res.timedOut,
-    error: res.error,
+    ...(dbCacheUninitialized ? { dbCacheUninitialized: true } : {}),
+    ...(reason ? { reason } : {}),
+    error: errorMsg,
     stdout: res.stdout,
     stderr: res.stderr,
     stdoutTruncated: res.stdoutTruncated,
@@ -721,6 +830,7 @@ module.exports = {
   isOfflineMode,
   findBinary,
   detectInstalledScanners,
+  detectScannerDbCache,
   formatNotChecked,
   buildDastArgs,
   buildStaticScannerArgs,

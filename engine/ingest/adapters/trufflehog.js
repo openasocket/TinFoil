@@ -5,6 +5,7 @@
 const {
   MAX_FINDINGS,
   buildCanonicalFinding,
+  normalizeIngestFilePath,
   parseBoundedJson,
 } = require('../common');
 const { sanitizeText } = require('../../../lib/censor');
@@ -15,7 +16,7 @@ function extractFileAndLine(item) {
   for (const key of ['Filesystem', 'Git', 'Github', 'Gitlab', 'S3']) {
     const src = data[key];
     if (src && typeof src === 'object') {
-      const file = src.file || src.repository || src.key || null;
+      const file = src.file || src.path || src.repository || src.key || null;
       const line = Number.isInteger(src.line) && src.line > 0 ? src.line : null;
       if (file) return { file: String(file), line };
     }
@@ -23,7 +24,7 @@ function extractFileAndLine(item) {
   return { file: null, line: null };
 }
 
-function ingestTrufflehogText(rawText) {
+function ingestTrufflehogText(rawText, options = {}) {
   const trimmed = String(rawText || '').trim();
   const entries = [];
 
@@ -60,7 +61,8 @@ function ingestTrufflehogText(rawText) {
     if (findings.length >= MAX_FINDINGS) break;
     const detector = sanitizeText(item.DetectorName || item.DetectorDescription || 'secret', 120);
     const verified = Boolean(item.Verified);
-    const { file, line } = extractFileAndLine(item);
+    const { file: rawFile, line } = extractFileAndLine(item);
+    const relFile = normalizeIngestFilePath(rawFile, options.repoRoot || null);
     const severity = verified ? 'critical' : 'high';
 
     findings.push(buildCanonicalFinding({
@@ -70,10 +72,11 @@ function ingestTrufflehogText(rawText) {
       severity,
       verification: verified ? 'sast-confirmed' : 'static-only',
       cwe: ['CWE-798'],
-      file,
+      file: relFile,
+      repoRoot: options.repoRoot || null,
       line,
       summary: sanitizeText(
-        `TruffleHog detector ${detector} matched in ${file || 'repository'}${line ? `:${line}` : ''} (secret value redacted).`,
+        `TruffleHog detector ${detector} matched in ${relFile || 'repository'}${line ? `:${line}` : ''} (secret value redacted).`,
         320
       ),
       rootFix: 'Revoke and rotate the exposed credential immediately, remove it from source/history, and load secrets from a managed secret store.',

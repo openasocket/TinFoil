@@ -544,3 +544,66 @@ test('install-tools.js static safety assertions (zero shell:true, zero curl|sh /
   assert.equal(enclaveEnvJson.datasetSync.enclave, true);
   assert.equal(enclaveEnvJson.datasetSync.offlineOnly, true);
 });
+
+test('beta-fix #6: install-tools.js --datasets --warm-db plans Trivy/Grype DB pre-warm with shell:false and honors --enclave', (t) => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tinfoil-warmdb-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const binDir = path.join(tmp, 'bin');
+  const configDir = path.join(tmp, 'crew-config');
+  fs.mkdirSync(binDir, { recursive: true });
+  const isWin = process.platform === 'win32';
+  for (const name of ['trivy', 'grype']) {
+    const p = path.join(binDir, isWin ? `${name}.cmd` : name);
+    fs.writeFileSync(p, isWin ? '@echo off\r\nexit /b 0\r\n' : '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  }
+
+  const baseEnv = {
+    PATH: binDir,
+    HOME: tmp,
+    CREW_CONFIG_DIR: configDir,
+    TRIVY_CACHE_DIR: path.join(tmp, 'trivy-cache'),
+    GRYPE_DB_CACHE_DIR: path.join(tmp, 'grype-cache'),
+  };
+
+  // Dry-run plans exact trivy/grype pre-warm argv and reports uninitialized cache status
+  const plan = buildInstallPlan({
+    platform: process.platform,
+    env: baseEnv,
+    includeDefaultDirs: false,
+    skipTools: true,
+    datasets: true,
+    warmDb: true,
+  });
+  assert.equal(plan.datasetSync.scannerDbCaches.trivy, 'uninitialized');
+  assert.equal(plan.datasetSync.scannerDbCaches.grype, 'uninitialized');
+  const trivyItem = plan.datasetSync.items.find((i) => i.id === 'trivy-db');
+  const grypeItem = plan.datasetSync.items.find((i) => i.id === 'grype-db');
+  assert.deepEqual(trivyItem.args, ['image', '--download-db-only']);
+  assert.deepEqual(grypeItem.args, ['db', 'update']);
+
+  // Enclave mode refuses remote DB pre-warm while keeping status reporting intact
+  const encPlan = buildInstallPlan({
+    platform: process.platform,
+    env: baseEnv,
+    includeDefaultDirs: false,
+    skipTools: true,
+    datasets: true,
+    warmDb: true,
+    enclave: true,
+  });
+  assert.equal(encPlan.datasetSync.items.find((i) => i.id === 'trivy-db').action, 'enclave-offline-check-only');
+  assert.equal(encPlan.datasetSync.items.find((i) => i.id === 'grype-db').action, 'enclave-offline-check-only');
+
+  // CLI --datasets --warm-db --dry-run --json exits 0 and stays <= 8192 UTF-8 bytes
+  const cliOut = execFileSync(
+    process.execPath,
+    [path.join(ROOT, 'scripts', 'install-tools.js'), '--datasets', '--warm-db', '--dry-run', '--json'],
+    { cwd: ROOT, encoding: 'utf8', env: { ...process.env, ...baseEnv, CREW_ENCLAVE: '' } }
+  );
+  assert.ok(Buffer.byteLength(cliOut, 'utf8') <= 8192);
+  const parsed = JSON.parse(cliOut);
+  assert.equal(parsed.datasetSync.includeWarmDb, true);
+  assert.ok(parsed.datasetSync.results.some((r) => r.id === 'trivy-db' && r.status === 'would-sync'));
+  assert.ok(parsed.datasetSync.results.some((r) => r.id === 'grype-db' && r.status === 'would-sync'));
+});

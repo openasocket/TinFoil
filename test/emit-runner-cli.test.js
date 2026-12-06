@@ -8,7 +8,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 
 const { emitAllArtifacts } = require('../engine/emit');
-const { emitSecurityReportHtml, emitSecurityReportPdfBuffer, loadSealSvgSafe, severityColor } = require('../engine/emit/report');
+const { emitSecurityReportHtml, emitSecurityReportPdfBuffer, loadSealSvgSafe, loadPersonaSealSvg, severityColor } = require('../engine/emit/report');
 const { CSV_HEADERS, emitFindingsCsv, emitFindingsJson, buildCensoredTinfoilStore } = require('../engine/emit/registers');
 const { emitSarifDocument, severityToSarifLevel } = require('../engine/emit/sarif');
 const { emitNeckbeardHandoffMarkdown, appendRainmakerSecurityProposals, MAX_INBOX_LINE_BYTES } = require('../engine/emit/handoff');
@@ -251,6 +251,15 @@ test('report.js: handles empty findings, mixed severities/verifications, missing
   const goodSvg = path.join(tmp, 'ok.svg');
   fs.writeFileSync(goodSvg, '<svg viewBox="0 0 10 10"><circle r="5"/></svg>');
   assert.equal(loadSealSvgSafe(goodSvg), '<svg viewBox="0 0 10 10"><circle r="5"/></svg>');
+
+  // Persona-aware hero+Crew seals (Pete & Petra) embed cleanly with TINFOIL SCANNED + portrait + Crew mark
+  const peteSeal = loadPersonaSealSvg('pete');
+  const petraSeal = loadPersonaSealSvg('petra');
+  assert.ok(peteSeal.includes('TINFOIL SCANNED') && peteSeal.includes('data:image/png;base64,'), 'Pete seal must embed hero portrait and TINFOIL SCANNED text');
+  assert.ok(petraSeal.includes('TINFOIL SCANNED') && petraSeal.includes('data:image/png;base64,'), 'Petra seal must embed hero portrait and TINFOIL SCANNED text');
+  assert.notEqual(peteSeal, petraSeal, 'Pete and Petra seals should render distinct hero portraits');
+  assert.ok(emitSecurityReportHtml({ persona: 'pete' }).includes('Paranoid Pete Security Attestation Seal'));
+  assert.ok(emitSecurityReportHtml({ persona: 'petra' }).includes('Paranoid Petra Security Attestation Seal'));
 });
 
 // ---------------------------------------------------------------------------
@@ -1241,4 +1250,64 @@ test('dast-gate.js: port/path scoping, redirect target validation, clock skew, i
   const nonGitStamp = getGitStamp(repo);
   assert.equal(nonGitStamp.gitCommit, '0'.repeat(40));
   assert.equal(nonGitStamp.gitDirty, false);
+});
+
+test('beta-fix #5 & #6: checkov unlinks leftover 0644 results_sarif.sarif and trivy/grype surface DB cache uninitialized note on timeout', async () => {
+  const tmp = mkTempDir('tinfoil-beta56-');
+  const binDir = path.join(tmp, 'bin');
+  const rawDir = path.join(tmp, '.security-audit', 'raw');
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(rawDir, { recursive: true });
+
+  for (const name of ['checkov', 'trivy', 'grype']) {
+    const p = path.join(binDir, name);
+    fs.writeFileSync(p, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  }
+  const env = {
+    PATH: binDir,
+    HOME: tmp,
+    TRIVY_CACHE_DIR: path.join(tmp, 'empty-trivy-cache'),
+    GRYPE_DB_CACHE_DIR: path.join(tmp, 'empty-grype-cache'),
+  };
+
+  // Bug #5: Checkov writes 0644 results_sarif.sarif -> runner copies atomically to 0600 outFile AND unlinks results_sarif.sarif
+  const checkovOut = path.join(rawDir, 'checkov-test.sarif');
+  const leftoverPath = path.join(rawDir, 'results_sarif.sarif');
+  const ckRes = await runScanner({
+    toolId: 'checkov',
+    repoRoot: tmp,
+    outFile: checkovOut,
+    env,
+    includeDefaultDirs: false,
+    spawnFn: () => {
+      fs.writeFileSync(leftoverPath, JSON.stringify({ version: '2.1.0', runs: [] }), { mode: 0o644 });
+      return { status: 0, stdout: '', stderr: '' };
+    },
+  });
+  assert.equal(ckRes.ok, true);
+  assert.equal(ckRes.outFileExists, true);
+  assert.equal(fs.existsSync(leftoverPath), false, 'leftover 0644 results_sarif.sarif must be unlinked after atomic capture');
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(checkovOut).mode & 0o777, 0o600);
+  }
+
+  // Bug #6: Trivy & Grype ETIMEDOUT with uninitialized DB cache surface actionable DB cache diagnostic instead of bare ETIMEDOUT
+  for (const toolId of ['trivy', 'grype']) {
+    const err = new Error(`spawnSync ${toolId} ETIMEDOUT`);
+    err.code = 'ETIMEDOUT';
+    const res = await runScanner({
+      toolId,
+      repoRoot: tmp,
+      outFile: path.join(rawDir, `${toolId}-timeout.sarif`),
+      env,
+      includeDefaultDirs: false,
+      spawnFn: () => ({ status: null, error: err, stdout: '', stderr: 'downloading vulnerability database...' }),
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.timedOut, true);
+    assert.equal(res.dbCacheUninitialized, true);
+    assert.match(res.reason, /DB cache uninitialized/i);
+    assert.match(res.reason, /--datasets --warm-db/);
+    assert.match(res.error, /DB cache uninitialized/i);
+  }
 });

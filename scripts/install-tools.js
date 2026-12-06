@@ -13,7 +13,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { SCANNER_CATALOG, findBinary } = require('../engine/runner');
+const { SCANNER_CATALOG, detectScannerDbCache, findBinary } = require('../engine/runner');
 const { inspectDatasets, isEnclaveMode } = require('../engine/datasets');
 const { filterWindowsPathext, getHomeDir } = require('../lib/fs-safe');
 
@@ -584,6 +584,7 @@ function buildDatasetSyncPlan({
   env = process.env,
   includeDatasets = false,
   includeRulesSync = false,
+  includeWarmDb = false,
   enclave = undefined,
   platform = process.platform,
   includeDefaultDirs = undefined,
@@ -770,13 +771,75 @@ function buildDatasetSyncPlan({
     }
   }
 
+  const scannerDbSpecs = [
+    { id: 'trivy-db', toolId: 'trivy', args: ['image', '--download-db-only'], display: 'trivy image --download-db-only' },
+    { id: 'grype-db', toolId: 'grype', args: ['db', 'update'], display: 'grype db update' },
+  ];
+  const scannerDbCaches = {};
+  for (const spec of scannerDbSpecs) {
+    const bin = detectScannerBinary(spec.toolId, effectiveEnv, { platform: plat, includeDefaultDirs });
+    if (!bin) {
+      scannerDbCaches[spec.toolId] = 'not-installed';
+    } else {
+      const cacheInfo = detectScannerDbCache(spec.toolId, effectiveEnv, plat);
+      scannerDbCaches[spec.toolId] = cacheInfo && cacheInfo.initialized ? 'ready' : 'uninitialized';
+    }
+    if (includeWarmDb) {
+      const cacheState = scannerDbCaches[spec.toolId];
+      if (!bin) {
+        items.push({
+          id: spec.id,
+          kind: 'scanner-db',
+          datasets: [spec.id],
+          dbCacheStatus: 'not-installed',
+          action: 'manual-required',
+          binary: null,
+          args: [],
+          command: null,
+          integrityOk: true,
+          note: `${spec.toolId} is not installed on PATH; install ${spec.toolId} before pre-warming its vulnerability DB.`,
+        });
+      } else if (enclaveActive) {
+        items.push({
+          id: spec.id,
+          kind: 'scanner-db',
+          datasets: [spec.id],
+          dbCacheStatus: cacheState,
+          action: 'enclave-offline-check-only',
+          binary: null,
+          args: [],
+          command: null,
+          integrityOk: true,
+          note: cacheState === 'ready'
+            ? `Enclave mode active: local ${spec.toolId} vulnerability DB cache is ready; remote DB update disabled.`
+            : `Enclave mode active: local ${spec.toolId} vulnerability DB cache is uninitialized; remote DB update disabled.`,
+        });
+      } else {
+        items.push({
+          id: spec.id,
+          kind: 'scanner-db',
+          datasets: [spec.id],
+          dbCacheStatus: cacheState,
+          action: 'sync',
+          binary: bin,
+          args: [...spec.args],
+          command: spec.display,
+          integrityOk: true,
+          note: `Pre-warms local ${spec.toolId} vulnerability DB cache (shell: false, scrubbed env) to avoid first-run scan timeouts.`,
+        });
+      }
+    }
+  }
+
   return {
-    enabled: Boolean(includeDatasets || includeRulesSync),
+    enabled: Boolean(includeDatasets || includeRulesSync || includeWarmDb),
     includeDatasets: Boolean(includeDatasets),
     includeRulesSync: Boolean(includeRulesSync),
+    includeWarmDb: Boolean(includeWarmDb),
     enclave: enclaveActive,
     offlineOnly: enclaveActive,
     crewBinary: crewBinary || null,
+    scannerDbCaches,
     ok: !rootError && Boolean(inspection.ok),
     rootError,
     inspection: {
@@ -796,6 +859,7 @@ function buildInstallPlan(options = {}) {
   const enclave = isEnclaveMode(env, { enclave: options.enclave });
   const includeDatasets = Boolean(options.datasets || options.includeDatasets);
   const includeRulesSync = Boolean(options.rulesSync || options.includeRulesSync);
+  const includeWarmDb = Boolean(options.warmDb || options.includeWarmDb);
   const managers = options.managers || detectPackageManagers(env, {
     platform,
     includeDefaultDirs: options.includeDefaultDirs,
@@ -853,11 +917,12 @@ function buildInstallPlan(options = {}) {
     };
   });
 
-  const datasetSync = (includeDatasets || includeRulesSync)
+  const datasetSync = (includeDatasets || includeRulesSync || includeWarmDb)
     ? buildDatasetSyncPlan({
       env,
       includeDatasets,
       includeRulesSync,
+      includeWarmDb,
       enclave,
       platform,
       includeDefaultDirs: options.includeDefaultDirs,
@@ -1054,9 +1119,11 @@ function executeInstallPlan(plan, options = {}) {
       enabled: true,
       includeDatasets: Boolean(dsPlan.includeDatasets),
       includeRulesSync: Boolean(dsPlan.includeRulesSync),
+      includeWarmDb: Boolean(dsPlan.includeWarmDb),
       enclave: dsEnclave,
       offlineOnly: dsEnclave,
       crewBinary: dsPlan.crewBinary || null,
+      ...(dsPlan.scannerDbCaches ? { scannerDbCaches: dsPlan.scannerDbCaches } : {}),
       ok: Boolean(dsPlan.ok) && dsFailed === 0 && dsBlocked === 0,
       rootError: dsPlan.rootError || null,
       installed: dsPlan.inspection ? dsPlan.inspection.installed : [],
@@ -1158,9 +1225,11 @@ function formatJsonReport(report, options = {}) {
       enabled: ds.enabled,
       includeDatasets: ds.includeDatasets,
       includeRulesSync: ds.includeRulesSync,
+      ...(ds.includeWarmDb ? { includeWarmDb: true } : {}),
       enclave: ds.enclave,
       offlineOnly: ds.offlineOnly,
       crewBinary: ds.crewBinary,
+      ...(ds.scannerDbCaches ? { scannerDbCaches: ds.scannerDbCaches } : {}),
       ok: ds.ok,
       ...(ds.rootError ? { rootError: ds.rootError } : {}),
       installed: ds.installed,
@@ -1255,6 +1324,7 @@ function parseCliArgs(argv = []) {
     failFast: false,
     datasets: false,
     rulesSync: false,
+    warmDb: false,
     enclave: false,
     help: false,
     platform: null,
@@ -1273,6 +1343,7 @@ function parseCliArgs(argv = []) {
     else if (a === '--fail-fast') opts.failFast = true;
     else if (a === '--datasets') opts.datasets = true;
     else if (a === '--rules-sync') opts.rulesSync = true;
+    else if (a === '--warm-db') opts.warmDb = true;
     else if (a === '--enclave') opts.enclave = true;
     else if (a === '-h' || a === '--help') opts.help = true;
     else if (a === '--platform' && argv[i + 1]) opts.platform = argv[++i];
@@ -1310,6 +1381,7 @@ function printUsage() {
     '  --fail-fast                     Stop on first install/sync failure (default: continue remaining)',
     '  --datasets                      Check/plan/sync offline exploit-intel datasets (cisa-kev-epss, osv-rustsec)',
     '  --rules-sync                    Verify/plan/sync pinned local Semgrep & Nuclei rules mirrors',
+    '  --warm-db                       Pre-warm local Trivy & Grype vulnerability DB caches (avoids first-run timeouts)',
     '  --enclave                       Air-gapped enclave mode: refuse remote installs/syncs, verify local state only',
     '  --json                          Output compact machine-readable JSON summary (<= 8 KiB)',
     '  -h, --help                      Show this help text',
@@ -1343,6 +1415,7 @@ function main(argv = process.argv.slice(2)) {
       noSudo: opts.noSudo,
       datasets: opts.datasets,
       rulesSync: opts.rulesSync,
+      warmDb: opts.warmDb,
       enclave: opts.enclave ? true : undefined,
     });
   } catch (err) {
