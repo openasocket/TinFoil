@@ -545,7 +545,7 @@ function syncOpenCode(bins, home, version, opts) {
 }
 
 // §4.5 Atomic Drop-In Presence Registration:
-// Validates crew-persona.json, strips installerTargets (Rust #[serde(deny_unknown_fields)]),
+// Validates crew-persona.json, strips installerTargets and tooling (Rust #[serde(deny_unknown_fields)]),
 // writes $CREW_CONFIG_DIR/registry/personas/tinfoil.json, and appends Crew's exact presence.jsonl schema.
 function registerPersonaPresence(options = {}) {
   const env = options.env || process.env;
@@ -562,7 +562,15 @@ function registerPersonaPresence(options = {}) {
     throw new Error('Invalid crew-persona.json: expected JSON object');
   }
   delete manifestObj.installerTargets;
+  delete manifestObj.tooling;
   const desc = validated.descriptor;
+  const registryCheck = validatePersonaDescriptor(JSON.stringify(manifestObj), {
+    expectedStem: desc.id,
+    fromRegistry: true,
+  });
+  if (!registryCheck.valid) {
+    throw new Error(`Invalid registry persona descriptor: ${registryCheck.reason}`);
+  }
 
   const crewDir = getCrewConfigDir(env);
   const personasDir = getPersonasRegistryDir(env);

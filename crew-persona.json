@@ -53,5 +53,17 @@
       "pi",
       "opencode"
     ]
+  },
+  "tooling": {
+    "engine": "engine/cli.js",
+    "toolInstaller": "scripts/install-tools.js",
+    "datasets": [
+      "cisa-kev-epss",
+      "osv-rustsec",
+      "mitre-cwe-capec",
+      "semgrep-rules",
+      "nuclei-templates"
+    ],
+    "foundryBuiltins": []
   }
 }

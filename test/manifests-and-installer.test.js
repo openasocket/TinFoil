@@ -9,6 +9,7 @@ const { execFileSync } = require('child_process');
 
 const ROOT = path.resolve(__dirname, '..');
 const { registerPersonaPresence, syncAllHarnesses } = require('../scripts/install-all');
+const { validatePersonaDescriptor } = require('../hooks/ensemble');
 
 test('AGENTS.md <= 110 lines and byte-identical to skills/tinfoil/SKILL.md body', () => {
   const agentsMd = fs.readFileSync(path.join(ROOT, 'AGENTS.md'), 'utf8');
@@ -80,6 +81,7 @@ test('install-all.js --dry-run exits 0 with zero disk writes and registers clean
   assert.equal(regObj.id, 'tinfoil');
   assert.equal(regObj.squad, 'domaincraft');
   assert.equal('installerTargets' in regObj, false, 'installerTargets must be stripped for Rust deny_unknown_fields');
+  assert.equal('tooling' in regObj, false, 'tooling must be stripped for Rust deny_unknown_fields');
 
   // Verify Crew canonical presence.jsonl schema
   const presenceLog = fs.readFileSync(path.join(tmpCrew, 'registry', 'presence.jsonl'), 'utf8');
@@ -94,7 +96,14 @@ test('install-all.js --dry-run exits 0 with zero disk writes and registers clean
   assert.equal(presenceRec.enclaveAware, true);
   assert.ok(typeof presenceRec.timestamp === 'string' && presenceRec.timestamp.endsWith('Z'));
 
-  // 3. Validate directly with Crew/scripts/validate-manifests.js and Crew/scripts/crew-ensemble.js if sibling Crew repo exists
+  // 3. Validate directly with TinFoil ensemble.js and sibling Crew validators if present
+  const rawRepoManifest = fs.readFileSync(path.join(ROOT, 'crew-persona.json'), 'utf8');
+  const rawDropInManifest = fs.readFileSync(regJsonPath, 'utf8');
+  const localRepoCheck = validatePersonaDescriptor(rawRepoManifest, { expectedStem: 'tinfoil', fromRegistry: false });
+  assert.equal(localRepoCheck.valid, true, `TinFoil ensemble.js rejected repo crew-persona.json: ${localRepoCheck.reason}`);
+  const localDropInCheck = validatePersonaDescriptor(rawDropInManifest, { expectedStem: 'tinfoil', fromRegistry: true });
+  assert.equal(localDropInCheck.valid, true, `TinFoil ensemble.js rejected drop-in registry JSON: ${localDropInCheck.reason}`);
+
   const crewDir = path.resolve(ROOT, '..', 'Crew');
   const crewValidatorPath = path.join(crewDir, 'scripts', 'validate-manifests.js');
   if (fs.existsSync(crewValidatorPath)) {
@@ -105,9 +114,15 @@ test('install-all.js --dry-run exits 0 with zero disk writes and registers clean
   const crewEnsemblePath = path.join(crewDir, 'scripts', 'crew-ensemble.js');
   if (fs.existsSync(crewEnsemblePath)) {
     const { validateAndNormalizeDescriptor } = require(crewEnsemblePath);
-    const repoManifestCheck = validateAndNormalizeDescriptor(fs.readFileSync(path.join(ROOT, 'crew-persona.json'), 'utf8'), 'tinfoil');
+    let repoManifestCheck = validateAndNormalizeDescriptor(rawRepoManifest, 'tinfoil');
+    if (!repoManifestCheck.ok && /unknown field ['"]tooling['"]/i.test(String(repoManifestCheck.reason || ''))) {
+      // Sibling Crew checkout predates optional repo-only "tooling"; verify all remaining fields against Crew.
+      const withoutTooling = JSON.parse(rawRepoManifest);
+      delete withoutTooling.tooling;
+      repoManifestCheck = validateAndNormalizeDescriptor(JSON.stringify(withoutTooling), 'tinfoil');
+    }
     assert.equal(repoManifestCheck.ok, true, `Crew crew-ensemble.js rejected repo crew-persona.json: ${repoManifestCheck.reason}`);
-    const dropInCheck = validateAndNormalizeDescriptor(fs.readFileSync(regJsonPath, 'utf8'), 'tinfoil');
+    const dropInCheck = validateAndNormalizeDescriptor(rawDropInManifest, 'tinfoil');
     assert.equal(dropInCheck.ok, true, `Crew crew-ensemble.js rejected drop-in registry JSON: ${dropInCheck.reason}`);
   }
 });
