@@ -445,7 +445,13 @@ test('validatePinnedMirrorDir() accepts valid HTTP-only pinned Nuclei/Semgrep mi
     ['dns', 'id: bad-dns\ninfo:\n  name: bad\ndns:\n  - name: "{{FQDN}}"\n', 'NUCLEI_FORBIDDEN_PROTOCOL'],
     ['network', 'id: bad-net\ninfo:\n  name: bad\nnetwork:\n  - host: ["{{Hostname}}"]\n', 'NUCLEI_FORBIDDEN_PROTOCOL'],
     ['whois', 'id: bad-whois\ninfo:\n  name: bad\nwhois:\n  - query: "{{Host}}"\n', 'NUCLEI_FORBIDDEN_PROTOCOL'],
+    ['tcp', 'id: bad-tcp\ninfo:\n  name: bad\ntcp:\n  - host: ["{{Hostname}}"]\n', 'NUCLEI_FORBIDDEN_PROTOCOL'],
+    ['flow-code', '{id: bad-flow, info: {name: bad}, http: [{method: GET, path: ["{{BaseURL}}"]}], code: [{engine: [sh], source: "id"}]}\n', 'NUCLEI_FORBIDDEN_PROTOCOL'],
+    ['explicit-key', 'id: bad-explicit\ninfo:\n  name: bad\nhttp:\n  - method: GET\n    path:\n      - "{{BaseURL}}"\n? code\n: [{engine: [sh], source: id}]\n', 'NUCLEI_FORBIDDEN_PROTOCOL'],
+    ['escaped-key', 'id: bad-escaped\ninfo:\n  name: bad\nhttp:\n  - method: GET\n    path:\n      - "{{BaseURL}}"\n"\\x63ode":\n  - engine: [sh]\n    source: id\n', 'NUCLEI_FORBIDDEN_PROTOCOL'],
     ['interactsh', 'id: bad-oast\ninfo:\n  name: bad\nhttp:\n  - method: GET\n    path:\n      - "{{BaseURL}}/?cb={{interactsh-url}}"\n', 'NUCLEI_FORBIDDEN_INTERACTSH'],
+    ['interactsh-proto', 'id: bad-oast-proto\ninfo:\n  name: bad\nhttp:\n  - method: GET\n    path:\n      - "{{BaseURL}}"\n    matchers:\n      - type: word\n        part: interactsh_protocol\n        words: [dns]\n', 'NUCLEI_FORBIDDEN_INTERACTSH'],
+    ['flow-external-url', 'id: bad-flow-url\ninfo:\n  name: bad\nhttp:\n  - method: GET\n    path: ["https://169.254.169.254/latest/meta-data/"]\n', 'NUCLEI_EXTERNAL_URL'],
   ];
   for (const [label, body, expectedCode] of hostileTemplates) {
     const badDir = path.join(datasetsRoot, `nuclei-bad-${label}`);
@@ -472,6 +478,14 @@ test('validatePinnedMirrorDir() accepts valid HTTP-only pinned Nuclei/Semgrep mi
   fs.writeFileSync(path.join(outsideDir, 'ok.yaml'), validNucleiTpl, 'utf8');
   assert.throws(
     () => validatePinnedMirrorDir('nuclei', outsideDir, env),
+    (err) => err && err.code === 'MIRROR_OUTSIDE_DATASETS_ROOT'
+  );
+  // Prefix-sibling directory (`datasets-evil`) must not bypass root containment
+  const siblingEvilDir = path.join(configDir, 'datasets-evil', 'nuclei');
+  fs.mkdirSync(siblingEvilDir, { recursive: true });
+  fs.writeFileSync(path.join(siblingEvilDir, 'ok.yaml'), validNucleiTpl, 'utf8');
+  assert.throws(
+    () => validatePinnedMirrorDir('nuclei', siblingEvilDir, env),
     (err) => err && err.code === 'MIRROR_OUTSIDE_DATASETS_ROOT'
   );
 });
@@ -517,6 +531,31 @@ test('assertSafeHeadlessChromeArgs() enforces --use-mock-keychain, --password-st
   assert.throws(
     () => assertSafeHeadlessChromeArgs(['--use-mock-keychain', '--password-store=basic', '--remote-debugging-address=0.0.0.0']),
     (err) => err && err.code === 'CHROME_UNSAFE_CDP_BIND'
+  );
+  // Rejects B1 bypasses: --use-mock-keychain=false, --no-use-mock-keychain, whitespace-padded flags, single-dash overrides, and flags after `--`
+  assert.throws(
+    () => assertSafeHeadlessChromeArgs(['--use-mock-keychain', '--password-store=basic', '--use-mock-keychain=false']),
+    (err) => err && err.code === 'CHROME_UNSAFE_HEADLESS_ARGS'
+  );
+  assert.throws(
+    () => assertSafeHeadlessChromeArgs(['--use-mock-keychain', '--password-store=basic', '--no-use-mock-keychain']),
+    (err) => err && err.code === 'CHROME_UNSAFE_HEADLESS_ARGS'
+  );
+  assert.throws(
+    () => assertSafeHeadlessChromeArgs([' --use-mock-keychain ', ' --password-store=basic ']),
+    (err) => err && err.code === 'CHROME_UNSAFE_HEADLESS_ARGS'
+  );
+  assert.throws(
+    () => assertSafeHeadlessChromeArgs(['--use-mock-keychain', '--password-store=basic', '-password-store=gnome']),
+    (err) => err && err.code === 'CHROME_UNSAFE_HEADLESS_ARGS'
+  );
+  assert.throws(
+    () => assertSafeHeadlessChromeArgs(['--use-mock-keychain', '--password-store=basic', '-remote-debugging-address=0.0.0.0']),
+    (err) => err && err.code === 'CHROME_UNSAFE_CDP_BIND'
+  );
+  assert.throws(
+    () => assertSafeHeadlessChromeArgs(['--', '--use-mock-keychain', '--password-store=basic']),
+    (err) => err && err.code === 'CHROME_UNSAFE_HEADLESS_ARGS'
   );
   assert.throws(
     () => assertSafeHeadlessChromeArgs('not-an-array'),

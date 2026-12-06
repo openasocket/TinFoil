@@ -16,6 +16,7 @@ const {
   buildDatasetSyncPlan,
   buildInstallPlan,
   executeInstallPlan,
+  formatJsonReport,
   parseCliArgs,
   resolveInstallCommand,
   resolveWindowsSafeInvocation,
@@ -484,4 +485,62 @@ test('install-tools.js static safety assertions (zero shell:true, zero curl|sh /
   assert.equal(checkJson.datasetSync.enabled, true);
   assert.equal(checkJson.datasetSync.includeDatasets, true);
   assert.equal(checkJson.datasetSync.includeRulesSync, true);
+
+  // package.json exposes check:tools script
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.equal(pkg.scripts['check:tools'], 'node scripts/install-tools.js --check --datasets --rules-sync');
+
+  // formatJsonReport strictly enforces <= maxBytes even with oversized crewBinary paths or tight caps
+  const oversizedReport = {
+    ...checkJson,
+    datasetSync: {
+      ...checkJson.datasetSync,
+      crewBinary: `/opt/${'a'.repeat(4000)}/crew`,
+      results: (checkJson.datasetSync.results || []).map((r) => ({
+        ...r,
+        binary: `/opt/${'b'.repeat(4000)}/crew`,
+        command: `/opt/${'c'.repeat(4000)}/crew datasets sync`,
+      })),
+    },
+  };
+  const capped8k = formatJsonReport(oversizedReport, { maxBytes: 8192 });
+  assert.ok(Buffer.byteLength(capped8k, 'utf8') <= 8192, 'formatJsonReport must enforce <= 8192 B even with oversized crewBinary');
+  assert.equal(JSON.parse(capped8k).truncated, true);
+
+  const capped512 = formatJsonReport(oversizedReport, { maxBytes: 512 });
+  assert.ok(Buffer.byteLength(capped512, 'utf8') <= 512, 'formatJsonReport must enforce tight maxBytes cap');
+  assert.equal(JSON.parse(capped512).truncated, true);
+
+  // Mixed-case env scrubbing strips all 10 keys regardless of case
+  const mixedScrubbed = scrubChildEnv({
+    Path: 'C:\\Windows\\System32',
+    node_options: '--evil',
+    Ld_Preload: '/tmp/x.so',
+    dyld_insert_libraries: '/tmp/y.dylib',
+    Git_Ssh_Command: 'evil',
+    bash_env: '/tmp/b',
+    prompt_command: 'evil',
+  });
+  assert.equal(mixedScrubbed.Path, 'C:\\Windows\\System32');
+  assert.equal(Object.keys(mixedScrubbed).length, 1);
+
+  // CREW_ENCLAVE=1 via CLI env forces enclave isolation without --enclave flag
+  const enclaveEnvOut = execFileSync(
+    process.execPath,
+    [path.join(ROOT, 'scripts', 'install-tools.js'), '--dry-run', '--datasets', '--rules-sync', '--json'],
+    {
+      cwd: ROOT,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${binDir}${path.delimiter}${process.env.PATH || ''}`,
+        CREW_CONFIG_DIR: configDir,
+        CREW_ENCLAVE: '1',
+      },
+    }
+  );
+  const enclaveEnvJson = JSON.parse(enclaveEnvOut);
+  assert.equal(enclaveEnvJson.enclave, true);
+  assert.equal(enclaveEnvJson.datasetSync.enclave, true);
+  assert.equal(enclaveEnvJson.datasetSync.offlineOnly, true);
 });
