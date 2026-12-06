@@ -386,4 +386,6 @@ All brand assets live on disk under `assets/` with measured pixel dimensions (Hi
 
 ## License & Crew Universe
 
-Licensed under the [MIT License](./LICENSE). Part of the [Crew Universe](https://thecrewis.here) (`DomainCraft` squad · `pipelinePriority: 200`).
+AGPL-3.0-only — see [LICENSE](./LICENSE). Commercial dual-licensing for proprietary or closed-source use is available via [thecrewis.here](https://thecrewis.here).
+
+Part of the [Crew Universe](https://thecrewis.here) (`DomainCraft` squad · `pipelinePriority: 200`).

@@ -179,8 +179,8 @@ test('all versioned manifests, README badge, default toolVersion constants, skil
   }
 
   const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
-  assert.ok(readme.includes(`version-v${ver}%20%C2%B7%20MIT`), `README.md badge must match v${ver}`);
-  assert.ok(readme.includes(`alt="v${ver} MIT"`), `README.md badge alt must match v${ver}`);
+  assert.ok(readme.includes(`version-v${ver}%20%C2%B7%20AGPL--3.0`), `README.md badge must match v${ver}`);
+  assert.ok(readme.includes(`alt="v${ver} AGPL-3.0-only"`), `README.md badge alt must match v${ver}`);
 
   const emitIdx = fs.readFileSync(path.join(ROOT, 'engine', 'emit', 'index.js'), 'utf8');
   const emitSarif = fs.readFileSync(path.join(ROOT, 'engine', 'emit', 'sarif.js'), 'utf8');

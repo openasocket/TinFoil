@@ -21,7 +21,7 @@ TinFoil/
 ├── CLAUDE.md                             # Claude Code instructions entry point
 ├── CREW_PROTOCOL.md                      # Single-owner store, wire envelope, and standby/ensemble protocol
 ├── INSTALL.md                            # 9-harness installer, flags, CLI shim, and Crew registry guide
-├── LICENSE                               # MIT License
+├── LICENSE                               # GNU AGPL-3.0-only License
 ├── README.md                             # Product overview, 3 Gates, skills/CLI matrix, doc index
 ├── SPEC.md                               # This specification
 ├── package.json                          # Node >= 18 package ("name": "tinfoil", bin: tinfoil, tinfoil-sync)
