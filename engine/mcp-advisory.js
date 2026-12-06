@@ -384,16 +384,31 @@ function validateToolScopes(config, template, errors) {
     addError(errors, 'MUTATING_SCOPE_REJECTED', 'Advisory connectors must be strictly read-only');
   }
 
-  if (Array.isArray(config.methods)) {
-    for (const rawMethod of config.methods) {
-      const m = String(rawMethod || '').trim().toUpperCase();
-      if (FORBIDDEN_HTTP_METHODS.has(m) || (m !== 'GET' && m !== 'HEAD' && m !== 'POST')) {
-        addError(
-          errors,
-          'MUTATING_SCOPE_REJECTED',
-          `Mutating or disallowed HTTP method "${safeErrorLabel(m, 16)}" rejected for read-only advisory connector`
-        );
+  if (config.methods !== undefined) {
+    if (!Array.isArray(config.methods)) {
+      addError(errors, 'MUTATING_SCOPE_REJECTED', '"methods" must be an array of read-only HTTP methods');
+    } else {
+      for (const rawMethod of config.methods) {
+        const m = String(rawMethod || '').trim().toUpperCase();
+        if (FORBIDDEN_HTTP_METHODS.has(m) || (m !== 'GET' && m !== 'HEAD' && m !== 'POST')) {
+          addError(
+            errors,
+            'MUTATING_SCOPE_REJECTED',
+            `Mutating or disallowed HTTP method "${safeErrorLabel(m, 16)}" rejected for read-only advisory connector`
+          );
+        }
       }
+    }
+  }
+
+  if (config.method !== undefined) {
+    const m = typeof config.method === 'string' ? config.method.trim().toUpperCase() : '';
+    if (!m || FORBIDDEN_HTTP_METHODS.has(m) || (m !== 'GET' && m !== 'HEAD' && m !== 'POST')) {
+      addError(
+        errors,
+        'MUTATING_SCOPE_REJECTED',
+        `Mutating or disallowed HTTP method "${safeErrorLabel(m || 'invalid', 16)}" rejected for read-only advisory connector`
+      );
     }
   }
 
@@ -624,7 +639,7 @@ function normalizeFullwidthDelimiters(text) {
     .replace(/\uFF1E/g, '>')
     .replace(/\uFF3B/g, '[')
     .replace(/\uFF3D/g, ']')
-    .replace(/\uFF0F/g, '/');
+    .replace(/[\uFF0F\u2044\u2215]/g, '/');
 }
 
 // Neutralizes reserved framing tags (including homoglyph-obfuscated and nested reconstructions)

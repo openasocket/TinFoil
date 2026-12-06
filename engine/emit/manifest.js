@@ -471,6 +471,12 @@ function verifyAuditManifest({
     return finalizeVerifyReport(baseFields, { mismatches, missing, symlinkViolations }, maxBytes);
   }
 
+  const declaredOutDir = typeof manifest.outDir === 'string' ? normalizeRepoRelPath(manifest.outDir) : null;
+  const expectedOutDir = normalizeRepoRelPath(outInfo.relPosix || 'security-audit') || 'security-audit';
+  if (!declaredOutDir || declaredOutDir !== expectedOutDir) {
+    mismatches.push({ relPath: baseFields.manifestRelPath, reason: 'manifest-outdir-mismatch' });
+  }
+
   const declaredManifestSha = sanitizeSha256(manifest.manifestSha256);
   const computedManifestSha = computeManifestSha256(manifest);
   if (!declaredManifestSha || !timingSafeSha256Equal(computedManifestSha, declaredManifestSha)) {

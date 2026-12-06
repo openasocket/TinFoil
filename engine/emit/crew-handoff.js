@@ -296,9 +296,9 @@ function compareRankedEntries(a, b) {
   if (epssDiff !== 0) return epssDiff;
   const verDiff = b.verRank - a.verRank;
   if (verDiff !== 0) return verDiff;
-  const idCmp = a.id.localeCompare(b.id);
-  if (idCmp !== 0) return idCmp;
-  return a.fingerprint.localeCompare(b.fingerprint);
+  if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+  if (a.fingerprint !== b.fingerprint) return a.fingerprint < b.fingerprint ? -1 : 1;
+  return 0;
 }
 
 function buildTargetPair(finding, idx, surfaceLookups) {
