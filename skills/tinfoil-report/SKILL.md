@@ -20,6 +20,10 @@ Generate the complete, auditable security deliverable package from correlated ca
    - `security-audit/security-report.html` (Dark-only executive/technical HTML report with embedded `assets/seal.svg`)
    - `security-audit/security-report.pdf` (Deterministic zero-dep PDF 1.4 plain-text summary; up to 42 findings inline, no embedded SVG)
    - `security-audit/remediation-handoff.md` (NeckBeard `/neckbeard-rerun`-compatible handoff)
+   - `security-audit/audit-manifest.json` (Tamper-evident SHA-256 digest manifest covering emitted artifacts)
    - `.tinfoil.json` (Strictly censored Tier 1 Crew index)
-2. **Verify Compliance Posture:** Confirm zero secrets/URLs/IPs/local paths leaked into `.tinfoil.json`, and include explicit `Not checked:` disclosures for any unavailable scanner or unverified static-only class.
-3. **Coordinate with RedLine:** Point `RedLine` to `security-audit/findings.sarif`, `security-audit/dast-authorization-attestation.md`, `security-audit/threat-model.md`, and `security-audit/security-report.pdf` for SOC 2 / HIPAA / CMMC / ISO 27001 evidence.
+2. **Emit Bounded Crew Briefs & Verify Artifact Integrity:**
+   - Generate `<= 8 KiB` sanitized JSON handoff briefs for peer personas via `node engine/cli.js handoff --target edgelord|neckbeard --json` (optional `--in <findings.json|sarif>`, `--out <dir>`, or `--local-reports`).
+   - Run `node engine/cli.js verify --json` (optional `--out <dir>` / `--local-reports`) to verify `audit-manifest.json` SHA-256 digests fail-closed (exits `0` when intact, `2` on tampering or missing files).
+3. **Verify Compliance Posture:** Confirm zero secrets/URLs/IPs/local paths leaked into `.tinfoil.json`, and include explicit `Not checked:` disclosures for any unavailable scanner, missing offline dataset, or unverified static-only class.
+4. **Coordinate with RedLine:** Point `RedLine` to `security-audit/findings.sarif`, `security-audit/audit-manifest.json`, `security-audit/dast-authorization-attestation.md`, `security-audit/threat-model.md`, and `security-audit/security-report.pdf` for SOC 2 / HIPAA / CMMC / ISO 27001 evidence.

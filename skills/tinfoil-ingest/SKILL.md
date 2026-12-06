@@ -16,5 +16,7 @@ Normalize, harden, and correlate external scanner outputs without stuffing raw s
    - Rejects files `> 32 MB`, JSON depth `> 32`, and XML documents containing `<!DOCTYPE` or `<!ENTITY` (XXE protection).
    - Strips ASCII control chars and Unicode bidi overrides from every emitted title, path, and summary.
    - Redacts `Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, JWTs, and cloud/API secret prefixes before writing deliverables.
-3. **Correlate with Crew Peers:** Automatically enriches findings using `.neckbeard.json` `[ext]->[int]` bridges, `.ai-audit/annotations.jsonl` PRISM scores, and `.edgelord.json` open breaches, deduplicating across tools by SHA-256 fingerprint.
+3. **Extract Advisories & Correlate with Datasets and Crew Peers:**
+   - Automatically extracts `CVE`/`GHSA`/`OSV` advisory IDs and package names/versions from SARIF and SBOM/SCA reports and enriches findings offline from `$CREW_CONFIG_DIR/datasets/` (CISA KEV, EPSS, OSV, and CWE/CAPEC; supports `--enclave` zero-network mode).
+   - Enriches findings using `.neckbeard.json` `[ext]->[int]` bridges, `.ai-audit/annotations.jsonl` PRISM scores, `.edgelord.json` open breaches, and attack-graph/SBOM import reachability, deduplicating across tools by SHA-256 fingerprint.
 4. **Verify Output:** Report counts by severity and verification tier (`dast-confirmed`, `test-confirmed`, `sast-confirmed`, `static-only`) and list all emitted artifact paths.
