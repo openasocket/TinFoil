@@ -10,6 +10,37 @@ const { execFileSync } = require('child_process');
 const ROOT = path.resolve(__dirname, '..');
 const { registerPersonaPresence, syncAllHarnesses } = require('../scripts/install-all');
 const { validatePersonaDescriptor } = require('../hooks/ensemble');
+const { handleSessionStart } = require('../hooks/session-start');
+const { handlePromptEvent } = require('../hooks/prompt');
+const { buildSubagentContext } = require('../hooks/subagent-start');
+const {
+  REQUIRED_HEADLESS_CHROME_FLAGS,
+  assertSafeHeadlessChromeArgs,
+} = require('../engine/config-validator');
+
+function walkFiles(dirPath, out = []) {
+  if (!fs.existsSync(dirPath)) return out;
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const abs = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      walkFiles(abs, out);
+    } else if (entry.isFile()) {
+      out.push(abs);
+    }
+  }
+  return out;
+}
+
+function isRepoRelativePath(rel) {
+  if (typeof rel !== 'string' || !rel.trim()) return false;
+  if (rel.startsWith('/') || rel.startsWith('~') || rel.includes('\\') || rel.includes('://')) return false;
+  if (/^[A-Za-z]:/.test(rel)) return false;
+  const parts = rel.split('/');
+  if (parts.some((p) => !p || p === '.' || p === '..')) return false;
+  const resolved = path.resolve(ROOT, rel);
+  const relBack = path.relative(ROOT, resolved);
+  return Boolean(relBack) && !relBack.startsWith('..') && !path.isAbsolute(relBack);
+}
 
 test('AGENTS.md <= 110 lines and byte-identical to skills/tinfoil/SKILL.md body', () => {
   const agentsMd = fs.readFileSync(path.join(ROOT, 'AGENTS.md'), 'utf8');
@@ -181,6 +212,243 @@ test('all versioned manifests, README badge, default toolVersion constants, skil
     assert.equal(head, '#!/usr/bin/env node', `${rel} must start with #!/usr/bin/env node`);
     if (process.platform !== 'win32') {
       assert.ok((fs.statSync(abs).mode & 0o111) !== 0, `${rel} must be executable (0o755)`);
+    }
+  }
+});
+
+test('all 8 skills enforce minimal standby frontmatter (<= 140 UTF-8 byte single-line description, disable-model-invocation, openai.yaml)', () => {
+  const crewManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'crew-persona.json'), 'utf8'));
+  const skillsDir = path.join(ROOT, 'skills');
+  const discoveredSkills = fs
+    .readdirSync(skillsDir, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && !d.name.startsWith('.'))
+    .map((d) => d.name)
+    .sort();
+
+  assert.equal(discoveredSkills.length, 8, `expected 8 skill directories, found ${discoveredSkills.length}`);
+  assert.deepEqual(
+    discoveredSkills,
+    [...crewManifest.skills].sort(),
+    'skills/ directory must match crew-persona.json skills list'
+  );
+
+  for (const skill of discoveredSkills) {
+    const skillPath = path.join(skillsDir, skill, 'SKILL.md');
+    assert.ok(fs.existsSync(skillPath), `missing ${skillPath}`);
+    const body = fs.readFileSync(skillPath, 'utf8');
+    const fmMatch = body.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
+    assert.ok(fmMatch, `${skill}/SKILL.md missing YAML frontmatter`);
+
+    const fmLines = fmMatch[1].split(/\r?\n/);
+    const descIndices = [];
+    for (let i = 0; i < fmLines.length; i += 1) {
+      if (/^description\s*:/.test(fmLines[i])) descIndices.push(i);
+    }
+    assert.equal(descIndices.length, 1, `${skill}/SKILL.md must declare exactly one description field`);
+
+    const descIdx = descIndices[0];
+    const rawDesc = fmLines[descIdx].replace(/^description\s*:\s*/, '').trim();
+    assert.ok(rawDesc.length > 0, `${skill}/SKILL.md description must be non-empty on a single line`);
+    assert.equal(/^[>|][-+]?$/.test(rawDesc), false, `${skill}/SKILL.md description must not use multiline YAML block scalars`);
+    if (descIdx + 1 < fmLines.length) {
+      assert.equal(
+        /^[ \t]+/.test(fmLines[descIdx + 1]),
+        false,
+        `${skill}/SKILL.md description must not wrap onto indented continuation lines`
+      );
+    }
+
+    const unquotedDesc =
+      (rawDesc.startsWith('"') && rawDesc.endsWith('"')) || (rawDesc.startsWith("'") && rawDesc.endsWith("'"))
+        ? rawDesc.slice(1, -1)
+        : rawDesc;
+    const descBytes = Buffer.byteLength(unquotedDesc, 'utf8');
+    assert.ok(descBytes > 0 && descBytes <= 140, `${skill}/SKILL.md description is ${descBytes} UTF-8 bytes (max 140)`);
+
+    assert.match(
+      fmMatch[1],
+      /^disable-model-invocation:\s*true\s*$/m,
+      `${skill}/SKILL.md must set disable-model-invocation: true`
+    );
+
+    const openaiYamlPath = path.join(skillsDir, skill, 'agents', 'openai.yaml');
+    assert.ok(fs.existsSync(openaiYamlPath), `missing ${openaiYamlPath}`);
+    const openaiYaml = fs.readFileSync(openaiYamlPath, 'utf8');
+    assert.match(
+      openaiYaml,
+      /^\s*allow_implicit_invocation:\s*false\s*$/m,
+      `${skill}/agents/openai.yaml must set allow_implicit_invocation: false`
+    );
+  }
+});
+
+test('skills/, agents/, rules/, and AGENTS.md stay <= 24 KiB with zero inline data blobs', () => {
+  const MAX_PROMPT_FILE_BYTES = 24576;
+  const MAX_JSON_BLOB_BYTES = 16384;
+  const checkedDirs = ['skills', 'agents', 'rules'];
+  const allFiles = [];
+
+  for (const dir of checkedDirs) {
+    for (const abs of walkFiles(path.join(ROOT, dir))) {
+      allFiles.push(abs);
+    }
+  }
+  const agentsMdPath = path.join(ROOT, 'AGENTS.md');
+  assert.ok(fs.existsSync(agentsMdPath), 'AGENTS.md must exist');
+  allFiles.push(agentsMdPath);
+
+  for (const abs of allFiles) {
+    const rel = path.relative(ROOT, abs);
+    const size = fs.statSync(abs).size;
+    assert.ok(size <= MAX_PROMPT_FILE_BYTES, `${rel} is ${size} bytes (cap ${MAX_PROMPT_FILE_BYTES})`);
+    assert.equal(
+      /\.(?:csv|sqlite|sqlite3|db)$/i.test(rel),
+      false,
+      `${rel} must not store inline dataset files (.csv/.sqlite/.db)`
+    );
+    if (/\.json$/i.test(rel)) {
+      assert.ok(size <= MAX_JSON_BLOB_BYTES, `${rel} is ${size} bytes (JSON cap ${MAX_JSON_BLOB_BYTES})`);
+    }
+  }
+});
+
+test('standby hooks emit 0 bytes on ordinary prompts when TinFoil is dormant', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tinfoil-standby-'));
+  try {
+    const tmpHome = path.join(tmpRoot, 'home');
+    const tmpCrew = path.join(tmpRoot, 'crew');
+    const tmpState = path.join(tmpRoot, 'state');
+    const tmpWs = path.join(tmpRoot, 'workspace');
+    fs.mkdirSync(tmpHome, { recursive: true });
+    fs.mkdirSync(tmpCrew, { recursive: true });
+    fs.mkdirSync(tmpState, { recursive: true });
+    fs.mkdirSync(tmpWs, { recursive: true });
+
+    const dormantEnv = {
+      PATH: process.env.PATH || '/usr/bin:/bin',
+      HOME: tmpHome,
+      CREW_CONFIG_DIR: tmpCrew,
+      TINFOIL_STATE_DIR: tmpState,
+    };
+
+    const ordinaryPrompts = [
+      'Fix the typo in README.md',
+      'Add unit tests for date formatting helpers',
+      'What scripts are defined in package.json?',
+    ];
+
+    // 1. In-process hook handlers emit empty string (0 bytes)
+    const ssOut = handleSessionStart({ cwd: tmpWs, session_id: 'standby-session' }, dormantEnv);
+    assert.equal(ssOut, '');
+    assert.equal(Buffer.byteLength(ssOut, 'utf8'), 0);
+
+    for (const prompt of ordinaryPrompts) {
+      const pOut = handlePromptEvent({ cwd: tmpWs, session_id: 'standby-session', prompt }, dormantEnv);
+      assert.equal(pOut, '', `prompt.js must emit 0 bytes for dormant prompt: ${prompt}`);
+      assert.equal(Buffer.byteLength(pOut, 'utf8'), 0);
+    }
+
+    const subOut = buildSubagentContext(
+      { cwd: tmpWs, session_id: 'standby-session', subagent_type: 'general-purpose', prompt: 'Summarize helper modules' },
+      dormantEnv
+    );
+    assert.equal(subOut, '');
+    assert.equal(Buffer.byteLength(subOut, 'utf8'), 0);
+
+    // 2. Subprocess CLI hook invocations emit 0 bytes to stdout
+    const cliChecks = [
+      ['hooks/session-start.js', { cwd: tmpWs, session_id: 'standby-cli' }],
+      ['hooks/prompt.js', { cwd: tmpWs, session_id: 'standby-cli', prompt: ordinaryPrompts[0] }],
+      ['hooks/subagent-start.js', { cwd: tmpWs, session_id: 'standby-cli', subagent_type: 'general-purpose', prompt: ordinaryPrompts[1] }],
+    ];
+    for (const [relHook, payload] of cliChecks) {
+      const stdout = execFileSync(process.execPath, [path.join(ROOT, relHook)], {
+        cwd: tmpWs,
+        env: dormantEnv,
+        input: JSON.stringify(payload),
+        encoding: 'utf8',
+      });
+      assert.equal(stdout, '', `${relHook} CLI must emit 0 bytes when dormant`);
+      assert.equal(Buffer.byteLength(stdout, 'utf8'), 0);
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('crew-persona.json declares valid repo-relative tooling metadata and registerPersonaPresence() strips it for Rust registry', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'crew-persona.json'), 'utf8'));
+  assert.ok(manifest.tooling && typeof manifest.tooling === 'object' && !Array.isArray(manifest.tooling), 'crew-persona.json must declare tooling object');
+
+  const { engine, toolInstaller, datasets, foundryBuiltins } = manifest.tooling;
+  assert.equal(isRepoRelativePath(engine), true, `tooling.engine must be repo-relative: ${engine}`);
+  assert.equal(isRepoRelativePath(toolInstaller), true, `tooling.toolInstaller must be repo-relative: ${toolInstaller}`);
+  assert.ok(fs.existsSync(path.join(ROOT, engine)), `tooling.engine target must exist: ${engine}`);
+  assert.ok(fs.existsSync(path.join(ROOT, toolInstaller)), `tooling.toolInstaller target must exist: ${toolInstaller}`);
+  assert.ok(Array.isArray(datasets) && datasets.length > 0, 'tooling.datasets must be a non-empty array');
+  for (const ds of datasets) {
+    assert.ok(typeof ds === 'string' && ds.trim().length > 0, `invalid tooling dataset id: ${ds}`);
+  }
+  assert.ok(Array.isArray(foundryBuiltins), 'tooling.foundryBuiltins must be an array');
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tinfoil-reg-strip-'));
+  try {
+    const tmpCrew = path.join(tmpRoot, '.config', 'crew');
+    const env = { ...process.env, HOME: tmpRoot, CREW_CONFIG_DIR: tmpCrew };
+    const result = registerPersonaPresence({ env, dryRun: false });
+    assert.equal(result.registered, true);
+
+    const regPath = path.join(tmpCrew, 'registry', 'personas', 'tinfoil.json');
+    assert.ok(fs.existsSync(regPath), 'registry/personas/tinfoil.json must be written');
+    const rawReg = fs.readFileSync(regPath, 'utf8');
+    const regObj = JSON.parse(rawReg);
+    assert.equal('tooling' in regObj, false, 'registerPersonaPresence() must strip tooling');
+    assert.equal('installerTargets' in regObj, false, 'registerPersonaPresence() must strip installerTargets');
+    const check = validatePersonaDescriptor(rawReg, { expectedStem: 'tinfoil', fromRegistry: true });
+    assert.equal(check.valid, true, `registry descriptor invalid after stripping: ${check.reason}`);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('scripts/install-tools.js forbids shell:true and shell pipes, and Chrome/CDP launch flags enforce mock keychain + basic password store', () => {
+  const installerSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'install-tools.js'), 'utf8');
+  assert.equal(/shell\s*:\s*true\b/i.test(installerSrc), false, 'scripts/install-tools.js must never use shell: true');
+  assert.equal(/\bcurl\b[^\n|]*\|\s*(?:ba|z|da|k|a)?sh\b/i.test(installerSrc), false, 'scripts/install-tools.js must never contain curl | sh');
+  assert.equal(/\bwget\b[^\n|]*\|\s*(?:ba|z|da|k|a)?sh\b/i.test(installerSrc), false, 'scripts/install-tools.js must never contain wget | sh');
+
+  // Verify Chrome/CDP guardrail helper requires both flags and rejects omissions
+  assert.ok(REQUIRED_HEADLESS_CHROME_FLAGS.includes('--use-mock-keychain'));
+  assert.ok(REQUIRED_HEADLESS_CHROME_FLAGS.includes('--password-store=basic'));
+  assert.doesNotThrow(() => {
+    assertSafeHeadlessChromeArgs(['--headless=new', '--use-mock-keychain', '--password-store=basic']);
+  });
+  assert.throws(
+    () => assertSafeHeadlessChromeArgs(['--headless=new', '--password-store=basic']),
+    /--use-mock-keychain/
+  );
+  assert.throws(
+    () => assertSafeHeadlessChromeArgs(['--headless=new', '--use-mock-keychain']),
+    /--password-store=basic/
+  );
+
+  // Static audit across engine/ and scripts/: any Chrome/CDP launch flags must enforce both mock-keychain & password-store=basic
+  const chromeLaunchPattern = /(?:--headless(?:=|\b)|--remote-debugging-(?:port|address)|puppeteer\.launch|chromium\.launch|chrome-headless-shell|google-chrome)/i;
+  const codeFiles = [
+    ...walkFiles(path.join(ROOT, 'engine')),
+    ...walkFiles(path.join(ROOT, 'scripts')),
+  ].filter((f) => /\.(?:c|m)?js$/i.test(f));
+
+  for (const abs of codeFiles) {
+    const src = fs.readFileSync(abs, 'utf8');
+    if (chromeLaunchPattern.test(src)) {
+      const rel = path.relative(ROOT, abs);
+      const enforcesDirectly = src.includes('--use-mock-keychain') && src.includes('--password-store=basic');
+      const enforcesViaValidator = src.includes('assertSafeHeadlessChromeArgs');
+      assert.ok(
+        enforcesDirectly || enforcesViaValidator,
+        `${rel} references Chrome/CDP launch flags without enforcing --use-mock-keychain and --password-store=basic`
+      );
     }
   }
 });
