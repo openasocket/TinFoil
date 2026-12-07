@@ -5,6 +5,7 @@
 // (critical|high|medium|kev -> exit code 3), and emits a strictly censored <= 8 KiB JSON diff.
 
 const {
+  EXTRA_SCRUB_PATTERNS,
   checkCrewStoreJson,
   findSensitiveMatch,
   normalizeRepoRelPath,
@@ -49,19 +50,7 @@ const ALLOWED_VERIFICATIONS = new Set([
   'unconfirmed',
 ]);
 
-// Extra RT-GATE-01 scrub patterns matching crew-handoff.js for URLs, IPs, emails, internal hosts, paths, auth headers.
-const EXTRA_SCRUB_PATTERNS = Object.freeze([
-  { re: /(?:https?|ftps?|ssh|wss?|file|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?):\/\/[^\s"'<>]+/gi, rep: '[redacted-url]' },
-  { re: /\blocalhost:\d{2,5}\b/gi, rep: '[redacted-host]' },
-  { re: /\b(?:Authorization|Cookie|Set-Cookie|X-API-Key|X-Auth-Token)\s*:\s*\S+/gi, rep: '[redacted-header]' },
-  { re: /\b[\w.+-]+@[\w-]+\.[\w.-]+\b/g, rep: '[redacted-email]' },
-  { re: /\b[\w-]+\.(?:internal|corp|local|lan|intranet|amazonaws\.com|rds\.amazonaws\.com|svc\.cluster\.local)\b/gi, rep: '[redacted-host]' },
-  { re: /\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/g, rep: '[redacted-ip]' },
-  { re: /\b(?:0x[0-9a-f]{8}|0[0-7]{1,3}\.(?:[0-9]{1,3}\.){2}[0-9]{1,3}|[0-9]{1,3}\.0[0-7]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|[0-9]{1,3}\.[0-9]{1,3}\.0[0-7]{1,3}\.[0-9]{1,3}|[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.0[0-7]{1,3})\b/gi, rep: '[redacted-ip]' },
-  { re: /(?<![A-Za-z0-9_.-])(?:\/{1,}(?:Users|home|private|var|tmp|Volumes|etc|root|opt|srv|mnt|proc|Library|Applications)\/\S+|~\/[^\s"'<>]+)/g, rep: '[redacted-path]' },
-  { re: /(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"'<>]+/g, rep: '[redacted-path]' },
-  { re: /\\\\[A-Za-z0-9_.-]+\\[A-Za-z0-9_.$ -]+/g, rep: '[redacted-path]' },
-]);
+// Reuses hardened EXTRA_SCRUB_PATTERNS from lib/censor.js for RT-GATE-01 parity.
 
 function compareAscii(a, b) {
   if (a < b) return -1;

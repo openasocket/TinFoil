@@ -62,7 +62,7 @@ function sanitizeDisplayRel(raw, fallback = 'unknown') {
   const norm = normalizeRepoRelPath(raw);
   if (norm && !findSensitiveMatch(norm)) return norm;
   const cleaned = sanitizeText(redactEvidence(String(raw || '')).text, 96)
-    .replace(/(?:[A-Za-z]:\\|\/)(?:[^\s:'"`<>|]+[/\\])+[^\s:'"`<>|]*/g, '<redacted-path>');
+    .replace(/(?:[A-Za-z]:\\|\/)(?:[^\s:'"`<>|/\\]+[/\\])+[^\s:'"`<>|]*/g, '<redacted-path>');
   if (cleaned && !findSensitiveMatch(cleaned)) return cleaned;
   return fallback;
 }
@@ -338,16 +338,33 @@ function finalizeVerifyReport(baseFields, lists, maxBytes) {
     };
   };
 
-  let doc = makeDoc(mCount, missCount, symCount);
-  while (byteLengthJson(doc) > cap && (mCount > 0 || missCount > 0 || symCount > 0)) {
-    if (mCount >= missCount && mCount >= symCount && mCount > 0) {
-      mCount = Math.max(0, mCount - Math.max(1, Math.floor(mCount / 4)));
-    } else if (missCount >= symCount && missCount > 0) {
-      missCount = Math.max(0, missCount - Math.max(1, Math.floor(missCount / 4)));
-    } else if (symCount > 0) {
-      symCount = Math.max(0, symCount - Math.max(1, Math.floor(symCount / 4)));
+  const shrinkCount = (current, builder) => {
+    let lo = 0;
+    let hi = current;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (byteLengthJson(builder(mid)) <= cap) lo = mid;
+      else hi = mid - 1;
     }
-    doc = makeDoc(mCount, missCount, symCount);
+    let best = lo;
+    while (best > 0 && byteLengthJson(builder(best)) > cap) best -= 1;
+    return best;
+  };
+
+  let doc = makeDoc(mCount, missCount, symCount);
+  if (byteLengthJson(doc) > cap) {
+    if (mCount > 0) {
+      mCount = shrinkCount(mCount, (m) => makeDoc(m, missCount, symCount));
+      doc = makeDoc(mCount, missCount, symCount);
+    }
+    if (byteLengthJson(doc) > cap && missCount > 0) {
+      missCount = shrinkCount(missCount, (mi) => makeDoc(mCount, mi, symCount));
+      doc = makeDoc(mCount, missCount, symCount);
+    }
+    if (byteLengthJson(doc) > cap && symCount > 0) {
+      symCount = shrinkCount(symCount, (s) => makeDoc(mCount, missCount, s));
+      doc = makeDoc(mCount, missCount, symCount);
+    }
   }
 
   const finalBytes = byteLengthJson(doc);

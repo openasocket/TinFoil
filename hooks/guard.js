@@ -49,7 +49,10 @@ function getProtectedSiblingStoreSet(env = process.env) {
 }
 
 function getAllowedOutDir(env = process.env) {
-  const raw = String((env && env.TINFOIL_OUT_DIR) || 'security-audit').trim().replace(/^\/+|\/+$/g, '');
+  const raw = String((env && env.TINFOIL_OUT_DIR) || 'security-audit')
+    .trim()
+    .replace(/^\/+/, '')
+    .replace(/(?<!\/)\/+$/, '');
   if (!raw || raw.includes('..') || raw.includes('\\') || raw.startsWith('.')) return 'security-audit';
   return raw;
 }
@@ -146,12 +149,56 @@ function extractApplyPatchPaths(patchText) {
   return paths;
 }
 
+// Linear O(N) shell segment tokenizer (no regex backtracking on unclosed quotes/backslashes).
 function tokenizeShellSegment(segment) {
+  const s = String(segment || '');
+  const len = s.length;
   const tokens = [];
-  const re = /"((?:\\.|[^"\\])*)"|'([^']*)'|([^\s]+)/g;
-  let m;
-  while ((m = re.exec(segment)) !== null) {
-    tokens.push(m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3]));
+  let i = 0;
+  while (i < len) {
+    while (i < len && (s[i] === ' ' || s[i] === '\t' || s[i] === '\r' || s[i] === '\n')) i += 1;
+    if (i >= len) break;
+    const ch = s[i];
+    if (ch === '"') {
+      i += 1;
+      let tok = '';
+      let closed = false;
+      while (i < len) {
+        const c = s[i];
+        if (c === '\\' && i + 1 < len) {
+          tok += c + s[i + 1];
+          i += 2;
+          continue;
+        }
+        if (c === '"') {
+          i += 1;
+          closed = true;
+          break;
+        }
+        tok += c;
+        i += 1;
+      }
+      tokens.push(closed ? tok : `"${tok}`);
+    } else if (ch === '\'') {
+      i += 1;
+      let tok = '';
+      let closed = false;
+      while (i < len) {
+        const c = s[i];
+        if (c === '\'') {
+          i += 1;
+          closed = true;
+          break;
+        }
+        tok += c;
+        i += 1;
+      }
+      tokens.push(closed ? tok : `'${tok}`);
+    } else {
+      const start = i;
+      while (i < len && s[i] !== ' ' && s[i] !== '\t' && s[i] !== '\r' && s[i] !== '\n') i += 1;
+      tokens.push(s.slice(start, i));
+    }
   }
   return tokens;
 }
@@ -195,6 +242,36 @@ function splitShellSubcommands(cmd) {
   return String(cmd || '').split(/(?:&&|\|\||;|(?<!>)\||\n)/).map((s) => s.trim()).filter(Boolean);
 }
 
+// Linear O(N) segment-scoped check: finds the FIRST match of `prefixRe` inside each
+// delimiter-split segment and tests only the trailing slice against `tailRe`.
+function hasCommandFlagInSegments(text, delimRe, prefixRe, tailRe) {
+  const segments = String(text || '').split(delimRe);
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    const m = prefixRe.exec(seg);
+    if (!m) continue;
+    const rest = seg.slice(m.index + m[0].length);
+    if (tailRe.test(rest)) return true;
+  }
+  return false;
+}
+
+// Linear O(N) check for `open(...['"][wa+]...)` without quadratic `[^)]*` backtracking.
+function hasInlineOpenWriteCall(text) {
+  const lower = String(text || '').toLowerCase();
+  let pos = 0;
+  while (pos < lower.length) {
+    const idx = lower.indexOf('open(', pos);
+    if (idx === -1) return false;
+    const closeIdx = lower.indexOf(')', idx + 5);
+    const argsSlice = closeIdx === -1 ? lower.slice(idx + 5) : lower.slice(idx + 5, closeIdx);
+    if (/['"][wa+]/.test(argsSlice)) return true;
+    if (closeIdx === -1) return false;
+    pos = closeIdx + 1;
+  }
+  return false;
+}
+
 function checkShellCommandMutation(command, cwd = process.cwd(), env = process.env) {
   const cmd = String(command || '');
   const dequoted = dequoteShellCommand(cmd);
@@ -204,7 +281,7 @@ function checkShellCommandMutation(command, cwd = process.cwd(), env = process.e
     /\bdast-attest\b/i.test(dequoted) ||
     /\bcreateAttestation\b/.test(dequoted) ||
     /--human-confirmed\b/i.test(dequoted) ||
-    /\b(?:cli\.js|tinfoil)\b[^\n|;&]*\battest\b/i.test(dequoted)
+    hasCommandFlagInSegments(dequoted, /[\n|;&]/, /\b(?:cli\.js|tinfoil)\b/i, /\battest\b/i)
   ) {
     return 'TinFoil DAST Scope Lock (Scoped & Attested gate): model/tool shell invocation of dast-attest/attest is forbidden; human operator must run interactive attestation directly';
   }
@@ -213,15 +290,24 @@ function checkShellCommandMutation(command, cwd = process.cwd(), env = process.e
   if (/\bln\b/.test(cmd)) {
     return 'TinFoil read-only fence blocks symlink/link creation via ln';
   }
-  if (/\bsed\b[^|;\n]*(?:\s-[a-zA-Z]*i|--in-place\b)/.test(cmd) || /\bperl\b[^|;\n]*\s-[a-zA-Z]*i/.test(cmd)) {
+  if (
+    hasCommandFlagInSegments(cmd, /[|;\n]/, /\bsed\b/, /(?:\s-[a-zA-Z]*i|--in-place\b)/) ||
+    hasCommandFlagInSegments(cmd, /[|;\n]/, /\bperl\b/, /\s-[a-zA-Z]*i/)
+  ) {
     return 'TinFoil read-only fence blocks in-place source file mutation commands';
   }
-  if (/\b(?:git\s+(?:apply|checkout|restore|clean|rm|mv|reset|revert|merge|rebase|switch|stash)|patch\b|sponge\b|dd\s+[^|;\n]*\bof=)\b/.test(cmd)) {
+  if (
+    /\b(?:git\s+(?:apply|checkout|restore|clean|rm|mv|reset|revert|merge|rebase|switch|stash)|patch|sponge)\b/.test(cmd) ||
+    hasCommandFlagInSegments(cmd, /[|;\n]/, /\bdd\s+/, /\bof=/)
+  ) {
     return 'TinFoil read-only fence blocks in-place source file mutation commands';
   }
   if (
     /\b(?:node\s+(?:-e|--eval)\b|python3?\s+-c\b|ruby\s+-e\b|perl\s+-e\b)/.test(cmd) &&
-    /(?:writeFile(?:Sync)?|appendFile(?:Sync)?|createWriteStream|copyFile(?:Sync)?|cpSync|truncate(?:Sync)?|open\([^)]*['"][wa+]|fs\.(?:rm|unlink|rename|chmod|mkdir)(?:Sync)?|os\.(?:remove|unlink|rename|chmod)|pathlib\b|shutil\b|write_text\b|write_bytes\b)/i.test(cmd)
+    (
+      /(?:writeFile(?:Sync)?|appendFile(?:Sync)?|createWriteStream|copyFile(?:Sync)?|cpSync|truncate(?:Sync)?|fs\.(?:rm|unlink|rename|chmod|mkdir)(?:Sync)?|os\.(?:remove|unlink|rename|chmod)|pathlib\b|shutil\b|write_text\b|write_bytes\b)/i.test(cmd) ||
+      hasInlineOpenWriteCall(cmd)
+    )
   ) {
     return 'TinFoil read-only fence blocks inline script file mutation commands';
   }
@@ -422,7 +508,7 @@ function checkDastShellCommand(command, cwd = process.cwd(), env = process.env) 
   const isDastBinary = DAST_BINARIES_RE.test(dequoted);
   const isHttpProbe = HTTP_PROBES_RE.test(dequoted);
   const isActiveHttpProbe = isDastBinary || isHttpProbe;
-  const urls = [...dequoted.matchAll(URL_IN_CMD_RE)].map((m) => m[0].replace(/[),.;]+$/, ''));
+  const urls = [...dequoted.matchAll(URL_IN_CMD_RE)].map((m) => m[0].replace(/(?<![),.;])[),.;]+$/, ''));
 
   if (!isActiveHttpProbe) return null;
 

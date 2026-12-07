@@ -129,9 +129,9 @@ function scrubChildEnv(env = process.env) {
 function readCurrentVersion() {
   try {
     const pkg = readJsonObjectBounded(path.join(ROOT, 'package.json'), MAX_MANIFEST_BYTES, 'package.json');
-    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.2.1';
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.2.2';
   } catch {
-    return '0.2.1';
+    return '0.2.2';
   }
 }
 
@@ -253,17 +253,53 @@ function getLatestCommitSha(env = process.env) {
 
 function mergeGrokEnabledPluginsToml(existingToml, pluginName = PLUGIN_ID) {
   const text = String(existingToml || '');
-  const sectionRe = /(\[plugins\][^\r\n]*(?:\r?\n(?!\[)[^\r\n]*)*?\r?\n\s*enabled\s*=\s*\[)([\s\S]*?)(\])/;
-  const m = text.match(sectionRe);
-  if (m) {
-    const inner = m[2];
-    if (new RegExp(`["']${pluginName}["']`).test(inner)) return text;
-    const trimmed = inner.trim();
-    const nextInner = trimmed ? `${trimmed}, "${pluginName}"` : `"${pluginName}"`;
-    return text.replace(sectionRe, `$1${nextInner}$3`);
+  const lines = text.split(/\r?\n/);
+  let inPlugins = false;
+  let pluginsHeaderIdx = -1;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      if (trimmed === '[plugins]') {
+        inPlugins = true;
+        if (pluginsHeaderIdx === -1) pluginsHeaderIdx = i;
+      } else {
+        inPlugins = false;
+      }
+      continue;
+    }
+    if (inPlugins && /^enabled[ \t]*=[ \t]*\[/.test(trimmed)) {
+      const openIdx = lines[i].indexOf('[');
+      let closeLine = i;
+      let closeCol = lines[i].indexOf(']', openIdx + 1);
+      while (closeCol === -1 && closeLine + 1 < lines.length) {
+        closeLine += 1;
+        closeCol = lines[closeLine].indexOf(']');
+      }
+      if (closeCol !== -1) {
+        const inner = closeLine === i
+          ? lines[i].slice(openIdx + 1, closeCol)
+          : [lines[i].slice(openIdx + 1), ...lines.slice(i + 1, closeLine), lines[closeLine].slice(0, closeCol)].join('\n');
+        if (inner.includes(`"${pluginName}"`) || inner.includes(`'${pluginName}'`)) {
+          return text;
+        }
+        const trimmedInner = inner.trim();
+        const nextInner = trimmedInner ? `${trimmedInner}, "${pluginName}"` : `"${pluginName}"`;
+        const prefix = lines[i].slice(0, openIdx + 1);
+        const suffix = lines[closeLine].slice(closeCol);
+        const updated = [...lines.slice(0, i), `${prefix}${nextInner}${suffix}`, ...lines.slice(closeLine + 1)];
+        return updated.join('\n');
+      }
+    }
   }
-  if (/^\[plugins\]\s*$/m.test(text)) {
-    return text.replace(/^\[plugins\]\s*$/m, `[plugins]\nenabled = ["${pluginName}"]`);
+
+  if (pluginsHeaderIdx !== -1) {
+    const updated = [
+      ...lines.slice(0, pluginsHeaderIdx + 1),
+      `enabled = ["${pluginName}"]`,
+      ...lines.slice(pluginsHeaderIdx + 1),
+    ];
+    return updated.join('\n');
   }
   const block = `[plugins]\nenabled = ["${pluginName}"]\n`;
   return text.trim().length === 0 ? block : `${text.trimEnd()}\n\n${block}`;
@@ -273,7 +309,7 @@ function mergeCodexConfigToml(existingToml, pluginName = PLUGIN_ID, repoUrl = RE
   let out = String(existingToml || '');
   let changed = false;
   // Remove legacy dead plugin_hooks feature toggle if present (docs/19)
-  const cleaned = out.replace(/^\s*plugin_hooks\s*=\s*(?:true|false)\s*\r?\n?/gm, '');
+  const cleaned = out.replace(/^[ \t]*plugin_hooks[ \t]*=[ \t]*(?:true|false)[ \t]*\r?\n?/gm, '');
   if (cleaned !== out) {
     out = cleaned;
     changed = true;

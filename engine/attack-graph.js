@@ -20,6 +20,7 @@ const path = require('path');
 const {
   assertJsonDepth,
   assertNotSymlinkIfExists,
+  dirIdentityKey,
   isPlainObject,
   readRegularFileBounded,
   resolveContainedPath,
@@ -30,11 +31,20 @@ const { readPeerContext } = require('../hooks/peer-bridge');
 
 const MAX_GRAPH_JSON_BYTES = 24 * 1024 * 1024; // 24 MiB
 const MAX_SOURCE_FILE_BYTES = 512 * 1024;      // 512 KiB per source file
+const MAX_TOTAL_SOURCE_BYTES = 32 * 1024 * 1024; // 32 MiB total scanned source budget
 const MAX_FILES_SCANNED = 600;
+const MAX_WALK_DEPTH = 32;
+const MAX_LINE_LENGTH = 4096;
+const DEFAULT_DEADLINE_MS = 30000;
 const MAX_DEPTH = 8;
 const MAX_PATHS = 500;
 const MAX_NODES = 8000;
 const MAX_BFS_EXPANSIONS = 4000;
+const MINIFIED_FILE_RE = /\.(?:min|bundle)\.(?:js|mjs|cjs|ts|css)$/i;
+const LOCKFILE_NAMES = new Set([
+  'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'Cargo.lock', 'go.sum',
+  'poetry.lock', 'Pipfile.lock', 'uv.lock', 'Gemfile.lock', 'composer.lock', 'packages.lock.json',
+]);
 
 const REACHABILITY_FACTORS = Object.freeze({
   unguardedEntry: 1.0,
@@ -96,13 +106,13 @@ const ENTRY_PATTERNS = Object.freeze([
   // Rust Axum Router::route("/path", get(handler))
   { kind: 'http-in', exts: ['.rs'], methodGroup: 2, routeGroup: 1, re: /\.\s*route\s*\(\s*"([^"\r\n]{1,120})"\s*,\s*(?:[A-Za-z_]\w*::)?(get|post|put|patch|delete|any)\s*\(/gi },
   // Rust Tauri IPC commands
-  { kind: 'ipc-in', exts: ['.rs'], re: /#\[\s*tauri::command(?:\([^)]*\))?\s*\]/g },
+  { kind: 'ipc-in', exts: ['.rs'], re: /#\[[ \t]*tauri::command(?:\([^()\r\n]{0,120}\))?[ \t]*\]/g },
   // Java / Kotlin Spring MVC & JAX-RS
   { kind: 'http-in', exts: ['.java', '.kt'], re: /@(Get|Post|Put|Patch|Delete|Request)Mapping\s*\(\s*(?:(?:value|path)\s*=\s*)?"([^"\r\n]{1,120})"/g },
   { kind: 'http-in', exts: ['.java', '.kt'], re: /@Path\s*\(\s*"([^"\r\n]{1,120})"\s*\)/g },
   // Ruby Sinatra / Rails routes & Rails controllers
-  { kind: 'http-in', exts: ['.rb'], re: /^\s*(get|post|put|patch|delete)\s*(?:\(\s*|\s+)['"]([^'"\r\n]{1,120})['"]/gim },
-  { kind: 'http-in', exts: ['.rb'], isControllerClass: true, re: /^\s*class\s+([A-Za-z_]\w*Controller)\s*<\s*(?:ApplicationController|ActionController::\w+)/gm },
+  { kind: 'http-in', exts: ['.rb'], re: /^[ \t]*(get|post|put|patch|delete)[ \t]*(?:\([ \t]*|[ \t]+)['"]([^'"\r\n]{1,120})['"]/gim },
+  { kind: 'http-in', exts: ['.rb'], isControllerClass: true, re: /^[ \t]*class[ \t]+([A-Za-z_]\w*Controller)[ \t]*<[ \t]*(?:ApplicationController|ActionController::\w+)/gm },
   // PHP Laravel/Symfony routes & HTTP superglobals
   { kind: 'http-in', exts: ['.php'], re: /\bRoute::(get|post|put|patch|delete|any)\s*\(\s*['"]([^'"\r\n]{1,120})['"]/gi },
   { kind: 'http-in', exts: ['.php'], re: /\$_(GET|POST|REQUEST|COOKIE|FILES)\s*\[/g },
@@ -116,7 +126,7 @@ const ENTRY_PATTERNS = Object.freeze([
 ]);
 
 const GUARD_PATTERNS = Object.freeze([
-  { kind: 'auth', re: /\b(?:requireAuth|authenticate|verifyJwt|verifyToken|jwt\.verify|isAuthenticated|getSession|currentUser|authMiddleware|@login_required|Depends\([^)]*auth)\b/i },
+  { kind: 'auth', re: /\b(?:requireAuth|authenticate|verifyJwt|verifyToken|jwt\.verify|isAuthenticated|getSession|currentUser|authMiddleware|@login_required|Depends\([^()\r\n]{0,200}auth)\b/i },
   { kind: 'authz', re: /\b(?:authorize|checkPermission|hasRole|assertOwner|owner_id\s*=|user_id\s*=|tenant_id\s*=|canAccess|enforcePolicy|rbac)\b/i },
   { kind: 'validate', re: /\b(?:zod|z\.object|joi\.|yup\.|ajv|validateSchema|parseInt|Number\.isInteger|pydantic|BaseModel|validator\.|assertSafe|sanitize)\b/i },
   { kind: 'path-guard', re: /\b(?:realpathSync|realpath|resolveContainedPath|assertNoAncestorSymlinks|O_NOFOLLOW|lstatSync|isSymbolicLink)\b/ },
@@ -124,12 +134,12 @@ const GUARD_PATTERNS = Object.freeze([
 ]);
 
 const SINK_PATTERNS = Object.freeze([
-  { sink: 'sql', cwe: 'CWE-89', weight: 95, re: /\b(?:db\.query|tx\.query|db\.exec\s*\(|tx\.exec\s*\(|pool\.query|client\.query|sequelize\.query|knex\.raw|\$queryRaw|execute\s*\([^)]*(?:SELECT|INSERT|UPDATE|DELETE)|executeQuery\s*\(|executeUpdate\s*\(|prepareStatement\s*\(|jdbcTemplate\.(?:query|execute|update)\s*\(|cursor\.execute|find_by_sql|connection\.execute|mysqli_query|mysql_query|pg_query|SqlCommand|ExecuteReader|ExecuteNonQuery|ExecuteScalar|FromSqlRaw|ExecuteSqlRaw|sqlx::query|prepare\s*\([^)]*\+|SELECT\s+.+\s+FROM\s+[^\n]*[\+\$#])|->query\s*\(/i },
+  { sink: 'sql', cwe: 'CWE-89', weight: 95, re: /\b(?:db\.query|tx\.query|db\.exec\s*\(|tx\.exec\s*\(|pool\.query|client\.query|sequelize\.query|knex\.raw|\$queryRaw|execute\s*\([^()\r\n]{0,256}(?:SELECT|INSERT|UPDATE|DELETE)|executeQuery\s*\(|executeUpdate\s*\(|prepareStatement\s*\(|jdbcTemplate\.(?:query|execute|update)\s*\(|cursor\.execute|find_by_sql|connection\.execute|mysqli_query|mysql_query|pg_query|SqlCommand|ExecuteReader|ExecuteNonQuery|ExecuteScalar|FromSqlRaw|ExecuteSqlRaw|sqlx::query|prepare\s*\([^()\r\n]{0,256}\+|SELECT[ \t]+[^\r\n]{1,200}[ \t]+FROM[ \t]+[^\r\n]{1,200}[\+\$#])|->query\s*\(/i },
   { sink: 'proc', cwe: 'CWE-78', weight: 95, re: /\b(?:child_process|exec\s*\(|execSync\s*\(|spawn\s*\(|spawnSync\s*\(|os\.system|subprocess\.(?:Popen|run|call)|exec\.Command(?:Context)?\s*\(|Runtime(?:\.getRuntime\(\))?\.exec\s*\(|ProcessBuilder\s*\(|Process\.Start\s*\(|Command::new|IO\.popen\s*\(|shell_exec\s*\(|passthru\s*\(|proc_open\s*\(|eval\s*\(|new\s+Function\s*\()|(?:^|[^.\w])system\s*(?:\(|["'`])/ },
-  { sink: 'fs', cwe: 'CWE-22', weight: 80, re: /\b(?:fs\.(?:readFile|writeFile|appendFile|unlink|rm|rename|createReadStream|createWriteStream|open)(?:Sync)?|os\.Open|os\.ReadFile|os\.WriteFile|std::fs::(?:read|write|remove)|open\s*\([^)]*['"][rwa])/ },
+  { sink: 'fs', cwe: 'CWE-22', weight: 80, re: /\b(?:fs\.(?:readFile|writeFile|appendFile|unlink|rm|rename|createReadStream|createWriteStream|open)(?:Sync)?|os\.Open|os\.ReadFile|os\.WriteFile|std::fs::(?:read|write|remove)|open\s*\([^()\r\n]{0,200}['"][rwa])/ },
   { sink: 'http-out', cwe: 'CWE-918', weight: 85, re: /\b(?:fetch\s*\(|axios(?:\.[a-z]+)?\s*\(|http\.request|https\.request|got\s*\(|requests\.(?:get|post|put|delete|request)|urllib\.request|reqwest::|http\.Get\s*\()/ },
   { sink: 'serde', cwe: 'CWE-502', weight: 85, re: /\b(?:pickle\.loads?|yaml\.load\s*\(|unserialize\s*\(|ObjectInputStream|Marshal\.load|DOMParser|xml2js|parseFromString)\b/ },
-  { sink: 'dom', cwe: 'CWE-79', weight: 78, re: /(?:\.innerHTML\s*=|\.outerHTML\s*=|document\.write\s*\(|dangerouslySetInnerHTML|v-html|res\.send\s*\([^)]*<)/ },
+  { sink: 'dom', cwe: 'CWE-79', weight: 78, re: /(?:\.innerHTML\s*=|\.outerHTML\s*=|document\.write\s*\(|dangerouslySetInnerHTML|v-html|res\.send\s*\([^()\r\n]{0,200}<)/ },
   { sink: 'crypto', cwe: 'CWE-327', weight: 65, re: /\b(?:createHash\s*\(\s*['"](?:md5|sha1)['"]|createCipher\s*\(|Math\.random\s*\(|DES|RC4|ECB)\b/i },
   { sink: 'ai', cwe: 'CWE-94', weight: 75, re: /\b(?:openai\.|anthropic\.|chat\.completions\.create|messages\.create|generateContent|systemPrompt|promptTemplate)\b/ },
   { sink: 'env', cwe: 'CWE-798', weight: 60, re: /\b(?:process\.env\.[A-Z0-9_]*(?:SECRET|KEY|TOKEN|PASS)|os\.environ\[)/ },
@@ -160,12 +170,36 @@ function toRepoRelPath(rawPath, canonRoot) {
   return normalizeRepoRelPath(trimmed.replace(/\\/g, '/'));
 }
 
-function walkRepoSourceFiles(canonRoot, maxFiles = MAX_FILES_SCANNED) {
+function isBinaryOrMinifiedSource(content, relFile = '') {
+  if (MINIFIED_FILE_RE.test(relFile)) return true;
+  if (typeof content !== 'string' || content.length === 0) return false;
+  const probeLen = Math.min(content.length, 4096);
+  if (content.indexOf('\0') >= 0 && content.indexOf('\0') < probeLen) return true;
+  if (content.length > 16384) {
+    let newlines = 0;
+    for (let i = 0; i < content.length; i += 1) {
+      if (content.charCodeAt(i) === 10) newlines += 1;
+    }
+    if (content.length / (newlines + 1) > 500) return true;
+  }
+  return false;
+}
+
+function walkRepoSourceFiles(canonRoot, maxFiles = MAX_FILES_SCANNED, options = {}) {
   const files = [];
-  const stack = [canonRoot];
+  const maxDepth = Math.min(Math.max(1, Number(options.maxDepth) || MAX_WALK_DEPTH), 64);
+  const deadline = typeof options.deadline === 'number' ? options.deadline : Infinity;
+  const visitedDirs = new Set();
+  try {
+    const rootId = dirIdentityKey(fs.lstatSync(canonRoot));
+    if (rootId) visitedDirs.add(rootId);
+  } catch { /* ignore */ }
+
+  const stack = [{ dir: canonRoot, depth: 0 }];
 
   while (stack.length > 0 && files.length < maxFiles) {
-    const dir = stack.pop();
+    if (Date.now() > deadline) break;
+    const { dir, depth } = stack.pop();
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1));
@@ -173,15 +207,19 @@ function walkRepoSourceFiles(canonRoot, maxFiles = MAX_FILES_SCANNED) {
       continue;
     }
     for (const ent of entries) {
-      if (files.length >= maxFiles) break;
+      if (files.length >= maxFiles || Date.now() > deadline) break;
       const full = path.join(dir, ent.name);
       try {
         const st = fs.lstatSync(full);
         if (st.isSymbolicLink()) continue;
         if (st.isDirectory()) {
-          if (SKIP_DIRS.has(ent.name)) continue;
-          stack.push(full);
+          if (SKIP_DIRS.has(ent.name) || depth >= maxDepth) continue;
+          const id = dirIdentityKey(st);
+          if (id && visitedDirs.has(id)) continue;
+          if (id) visitedDirs.add(id);
+          stack.push({ dir: full, depth: depth + 1 });
         } else if (st.isFile()) {
+          if (LOCKFILE_NAMES.has(ent.name) || MINIFIED_FILE_RE.test(ent.name)) continue;
           const ext = path.extname(ent.name).toLowerCase();
           if (!CODE_EXTS.has(ext)) continue;
           const rel = toRepoRelPath(full, canonRoot);
@@ -206,32 +244,34 @@ function extractFunctions(content, ext) {
   const patterns = [];
   if (['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts'].includes(ext)) {
     patterns.push(
-      /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/,
-      /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/,
-      /^\s*(?:public|private|protected|static|async|\s)*([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?::\s*[^\{]+)?\{/
+      /^[ \t]*(?:export[ \t]+)?(?:default[ \t]+)?(?:async[ \t]+)?function[ \t]+([A-Za-z_$][\w$]*)[ \t]*\(/,
+      /^[ \t]*(?:export[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][\w$]*)[ \t]*=[ \t]*(?:async[ \t]+)?(?:\([^()\r\n]{0,256}\)|[A-Za-z_$][\w$]*)[ \t]*=>/,
+      /^[ \t]*(?:(?:public|private|protected|static|async)[ \t]+)*([A-Za-z_$][\w$]*)[ \t]*\([^()\r\n]{0,256}\)[ \t]*(?::[ \t]*[^\{\r\n]{1,128})?\{/
     );
   } else if (ext === '.py') {
-    patterns.push(/^\s*(?:async\s+)?def\s+([A-Za-z_][\w]*)\s*\(/);
+    patterns.push(/^[ \t]*(?:async[ \t]+)?def[ \t]+([A-Za-z_][\w]*)[ \t]*\(/);
   } else if (ext === '.go') {
-    patterns.push(/^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_][\w]*)\s*\(/);
+    patterns.push(/^[ \t]*func[ \t]+(?:\([^()\r\n]{0,128}\)[ \t]*)?([A-Za-z_][\w]*)[ \t]*\(/);
   } else if (ext === '.rs') {
-    patterns.push(/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][\w]*)\s*[<(]/);
+    patterns.push(/^[ \t]*(?:pub(?:\([^()\r\n]{0,64}\))?[ \t]+)?(?:async[ \t]+)?fn[ \t]+([A-Za-z_][\w]*)[ \t]*[<(]/);
   } else if (ext === '.java') {
-    patterns.push(/^\s*(?:(?:public|private|protected|static|final|synchronized|abstract|native|default)\s+)+(?:<[^>]{1,64}>\s+)?[A-Za-z_][\w.<>\[\]?]*(?:<[^<>]{1,64}>)?\s+([A-Za-z_][\w]*)\s*\(/);
+    patterns.push(/^[ \t]*(?:(?:public|private|protected|static|final|synchronized|abstract|native|default)[ \t]+)+(?:<[^>\r\n]{1,64}>[ \t]+)?[A-Za-z_][\w.<>\[\]?]{0,64}(?:<[^<>\r\n]{1,64}>)?[ \t]+([A-Za-z_][\w]*)[ \t]*\(/);
   } else if (ext === '.kt') {
-    patterns.push(/^\s*(?:(?:public|private|protected|internal|override|open|final|suspend|inline|tailrec)\s+)*fun\s+(?:<[^>]{1,64}>\s+)?(?:[A-Za-z_][\w.<>?]*\.)?([A-Za-z_][\w]*)\s*\(/);
+    patterns.push(/^[ \t]*(?:(?:public|private|protected|internal|override|open|final|suspend|inline|tailrec)[ \t]+)*fun[ \t]+(?:<[^>\r\n]{1,64}>[ \t]+)?(?:[A-Za-z_][\w.<>?]{0,64}\.)?([A-Za-z_][\w]*)[ \t]*\(/);
   } else if (ext === '.rb') {
-    patterns.push(/^\s*def\s+(?:self\.)?([A-Za-z_][\w?!]*)\b/);
+    patterns.push(/^[ \t]*def[ \t]+(?:self\.)?([A-Za-z_][\w?!]*)\b/);
   } else if (ext === '.php') {
-    patterns.push(/^\s*(?:(?:public|private|protected|static|final|abstract)\s+)*function\s+&?\s*([A-Za-z_][\w]*)\s*\(/);
+    patterns.push(/^[ \t]*(?:(?:public|private|protected|static|final|abstract)[ \t]+)*function[ \t]+&?[ \t]*([A-Za-z_][\w]*)[ \t]*\(/);
   } else if (ext === '.cs') {
-    patterns.push(/^\s*(?:(?:public|private|protected|internal|static|virtual|override|async|sealed|extern|new|partial)\s+)+[A-Za-z_][\w.<>\[\]?]*(?:<[^<>]{1,64}>)?\s+([A-Za-z_][\w]*)\s*(?:<[^<>]{1,64}>)?\s*\(/);
+    patterns.push(/^[ \t]*(?:(?:public|private|protected|internal|static|virtual|override|async|sealed|extern|new|partial)[ \t]+)+[A-Za-z_][\w.<>\[\]?]{0,64}(?:<[^<>\r\n]{1,64}>)?[ \t]+([A-Za-z_][\w]*)[ \t]*(?:<[^<>\r\n]{1,64}>)?[ \t]*\(/);
   } else {
-    patterns.push(/^\s*(?:public|private|protected|static|async|def|func|function)\s+(?:[A-Za-z0-9_<>\[\]]+\s+)?([A-Za-z_][\w]*)\s*\(/);
+    patterns.push(/^[ \t]*(?:public|private|protected|static|async|def|func|function)[ \t]+(?:[A-Za-z0-9_<>\[\]]{1,64}[ \t]+)?([A-Za-z_][\w]*)[ \t]*\(/);
   }
 
   for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
+    const rawLine = lines[i];
+    if (!rawLine || rawLine.length > MAX_LINE_LENGTH) continue;
+    const line = rawLine;
     for (const re of patterns) {
       const m = line.match(re);
       if (m && m[1] && !RESERVED_CALL_NAMES.has(m[1])) {
@@ -284,11 +324,11 @@ function extractImports(content, relFile, allFilesSet) {
   };
 
   const patterns = [
-    /\brequire\s*\(\s*['"]([^'"\r\n]+)['"]\s*\)/g,
-    /\bimport\s+(?:[^'"]+\s+from\s+)?['"]([^'"\r\n]+)['"]/g,
-    /\bexport\s+[^'"]+\s+from\s+['"]([^'"\r\n]+)['"]/g,
-    /\brequire_relative\s*\(?\s*['"]([^'"\r\n]+)['"]/g,
-    /\b(?:require|require_once|include|include_once)\s*(?:\(\s*)?(?:__DIR__\s*\.\s*)?['"]\/?([^'"\r\n]+)['"]/g,
+    /\brequire\s*\(\s*['"]([^'"\r\n]{1,240})['"]\s*\)/g,
+    /\bimport[ \t]+(?:[^'"\r\n;]{1,200}[ \t]+from[ \t]+)?['"]([^'"\r\n]{1,240})['"]/g,
+    /\bexport[ \t]+[^'"\r\n;]{1,200}[ \t]+from[ \t]+['"]([^'"\r\n]{1,240})['"]/g,
+    /\brequire_relative[ \t]*\(?[ \t]*['"]([^'"\r\n]{1,240})['"]/g,
+    /\b(?:require|require_once|include|include_once)[ \t]*(?:\([ \t]*)?(?:__DIR__[ \t]*\.[ \t]*)?['"]\/?([^'"\r\n]{1,240})['"]/g,
   ];
   for (const re of patterns) {
     let m;
@@ -302,7 +342,7 @@ function extractImports(content, relFile, allFilesSet) {
   }
 
   // Python `from <module> import <names>` (handles `.mod`, `..pkg.mod`, `from . import mod`, and `from pkg.mod import fn`)
-  const pyFromRe = /^\s*from\s+(\.*[A-Za-z0-9_.]*)\s+import\s+([A-Za-z0-9_,\s*]+)/gm;
+  const pyFromRe = /^[ \t]*from[ \t]+(\.{1,16}[A-Za-z0-9_.]*|[A-Za-z_][A-Za-z0-9_.]*)[ \t]+import[ \t]+([A-Za-z0-9_, \t*]+)/gm;
   let pm;
   while ((pm = pyFromRe.exec(content)) !== null) {
     const rawMod = pm[1];
@@ -350,6 +390,25 @@ function normalizeHttpMethod(raw) {
   return 'HTTP';
 }
 
+function buildLineStartOffsets(content) {
+  const starts = [0];
+  for (let i = 0; i < content.length; i += 1) {
+    if (content.charCodeAt(i) === 10) starts.push(i + 1);
+  }
+  return starts;
+}
+
+function offsetToLineNumber(lineStarts, index) {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (lineStarts[mid] <= index) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo + 1;
+}
+
 function analyzeFileSecuritySignals(content, relFile) {
   const entries = [];
   const entrySeen = new Set();
@@ -357,6 +416,7 @@ function analyzeFileSecuritySignals(content, relFile) {
   const sinks = [];
   const sinkSeen = new Set();
   const ext = path.posix.extname(relFile).toLowerCase();
+  const lineStarts = buildLineStartOffsets(content);
 
   for (const ep of ENTRY_PATTERNS) {
     if (ep.exts && !ep.exts.includes(ext)) continue;
@@ -364,7 +424,7 @@ function analyzeFileSecuritySignals(content, relFile) {
     const re = new RegExp(ep.re.source, flags);
     let m;
     while ((m = re.exec(content)) !== null) {
-      const lineNum = content.slice(0, m.index).split(/\r?\n/).length;
+      const lineNum = offsetToLineNumber(lineStarts, m.index);
       if (ep.kind === 'http-in') {
         let rawMethod = '';
         let rawRoute = '';
@@ -412,7 +472,9 @@ function analyzeFileSecuritySignals(content, relFile) {
 
   const lines = content.split(/\r?\n/);
   for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
+    const rawLine = lines[i];
+    if (!rawLine) continue;
+    const line = rawLine.length > MAX_LINE_LENGTH ? rawLine.slice(0, MAX_LINE_LENGTH) : rawLine;
     for (const sp of SINK_PATTERNS) {
       if (sp.re.test(line)) {
         const key = `${sp.sink}:${i + 1}`;
@@ -524,6 +586,12 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
   const canonRoot = fs.existsSync(repoRoot) ? fs.realpathSync(repoRoot) : path.resolve(repoRoot);
   const maxDepth = Math.min(Math.max(1, Number(options.maxDepth) || MAX_DEPTH), 16);
   const maxPaths = Math.min(Math.max(1, Number(options.maxPaths) || MAX_PATHS), 2000);
+  const maxTotalBytes = Math.min(
+    Math.max(MAX_SOURCE_FILE_BYTES, Number(options.maxTotalBytes) || MAX_TOTAL_SOURCE_BYTES),
+    MAX_TOTAL_SOURCE_BYTES
+  );
+  const timeoutMs = Math.max(100, Number(options.timeoutMs) || DEFAULT_DEADLINE_MS);
+  const deadline = Date.now() + timeoutMs;
 
   const peer = readPeerContext(canonRoot);
   const rustyLoad = options.skipRustyGraphify
@@ -550,7 +618,10 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
   if (peer.edgelord) dataSourcesUsed.push('.edgelord.json (open red-team breaches)');
 
   // Collect repo files (union of RustyGraphify files + workspace walk so gaps are always filled)
-  const walkedFiles = walkRepoSourceFiles(canonRoot, options.maxFiles || MAX_FILES_SCANNED);
+  const walkedFiles = walkRepoSourceFiles(canonRoot, options.maxFiles || MAX_FILES_SCANNED, {
+    maxDepth: options.maxWalkDepth || MAX_WALK_DEPTH,
+    deadline,
+  });
   const allFilesSet = new Set(walkedFiles);
   if (rusty) {
     for (const n of rusty.nodes) {
@@ -606,7 +677,9 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
 
   // 2. Scan source files to fill missing nodes/edges AND enrich EVERY node with entry/guard/sink security semantics
   const fileContents = new Map();
+  let totalBytesRead = 0;
   for (const relFile of allFiles) {
+    if (Date.now() > deadline || totalBytesRead >= maxTotalBytes) break;
     let content = '';
     try {
       const info = resolveContainedPath(canonRoot, relFile, relFile);
@@ -614,6 +687,8 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
     } catch {
       continue;
     }
+    totalBytesRead += Buffer.byteLength(content, 'utf8');
+    if (isBinaryOrMinifiedSource(content, relFile)) continue;
     fileContents.set(relFile, content);
 
     const fileNode = ensureNode(relFile, { file: relFile, kind: 'file' });
@@ -721,18 +796,22 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
   const nbIntFiles = new Set();
   if (peer.neckbeard && isPlainObject(peer.neckbeard.boundaries)) {
     const b = peer.neckbeard.boundaries;
-    const collect = (obj, target) => {
-      if (!obj || typeof obj !== 'object') return;
+    const collect = (obj, target, depth = 0, seen = new WeakSet(), budget = { count: 0 }) => {
+      if (!obj || typeof obj !== 'object' || depth > 16 || budget.count >= 10000 || seen.has(obj)) return;
+      seen.add(obj);
+      budget.count += 1;
       for (const val of Object.values(obj)) {
+        if (budget.count >= 10000) break;
         if (Array.isArray(val)) {
           for (const item of val) {
             const f = normalizeRepoRelPath(typeof item === 'string' ? item : (item && (item.file || item.path)));
             if (f) target.add(f);
           }
         } else if (isPlainObject(val)) {
-          collect(val, target);
+          collect(val, target, depth + 1, seen, budget);
         }
       }
+      seen.delete(obj);
     };
     collect(b.external, nbExtFiles);
     collect(b.internal, nbIntFiles);
@@ -963,7 +1042,7 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
 
 function mermaidNodeId(raw, idxMap) {
   if (!idxMap.has(raw)) {
-    const clean = String(raw).replace(/[^A-Za-z0-9_]/g, '_').replace(/^_+|_+$/g, '').slice(0, 24);
+    const clean = String(raw).replace(/[^A-Za-z0-9_]/g, '_').replace(/^_+/, '').replace(/(?<!_)_+$/, '').slice(0, 24);
     idxMap.set(raw, `G_${idxMap.size + 1}_${clean || 'N'}`);
   }
   return idxMap.get(raw);

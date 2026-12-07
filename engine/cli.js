@@ -142,15 +142,28 @@ function buildCompactEmitSummary(emitted, {
   if (byteLen(summary) <= maxBytes) return summary;
 
   summary.truncated = true;
-  while (summary.notChecked.length > 0 && byteLen(summary) > maxBytes) {
-    summary.notChecked.pop();
-  }
-  while (Array.isArray(summary.expiredWaivers) && summary.expiredWaivers.length > 0 && byteLen(summary) > maxBytes) {
-    summary.expiredWaivers.pop();
-  }
-  while (Array.isArray(summary.transitions) && summary.transitions.length > 0 && byteLen(summary) > maxBytes) {
-    summary.transitions.pop();
-  }
+  const shrinkArrayField = (key) => {
+    const arr = summary[key];
+    if (!Array.isArray(arr) || arr.length === 0 || byteLen(summary) <= maxBytes) return;
+    const orig = arr;
+    let lo = 0;
+    let hi = orig.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      summary[key] = orig.slice(0, mid);
+      if (byteLen(summary) <= maxBytes) lo = mid;
+      else hi = mid - 1;
+    }
+    let best = lo;
+    summary[key] = orig.slice(0, best);
+    while (best > 0 && byteLen(summary) > maxBytes) {
+      best -= 1;
+      summary[key] = orig.slice(0, best);
+    }
+  };
+  shrinkArrayField('notChecked');
+  shrinkArrayField('expiredWaivers');
+  shrinkArrayField('transitions');
   return summary;
 }
 

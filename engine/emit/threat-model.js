@@ -16,7 +16,7 @@ const STRIDE_MAP = Object.freeze([
 ]);
 
 function mermaidSafeId(str, idx) {
-  const clean = String(str || '').replace(/[^A-Za-z0-9_]/g, '_').replace(/^_+|_+$/g, '').slice(0, 28);
+  const clean = String(str || '').replace(/[^A-Za-z0-9_]/g, '_').replace(/^_+/, '').replace(/(?<!_)_+$/, '').slice(0, 28);
   return clean ? `N_${clean}_${idx}` : `N_${idx}`;
 }
 

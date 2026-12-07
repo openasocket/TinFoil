@@ -116,7 +116,7 @@ const RESERVED_FRAMING_TAG_NAMES = Object.freeze([
   'executive_nudge',
 ]);
 const RESERVED_FRAMING_TAG_SET = new Set(RESERVED_FRAMING_TAG_NAMES);
-const RESERVED_FRAMING_TAG_RE = /<\s*\/?\s*(?:untrusted_external_human_data|untrusted_cross_effort_data|untrusted_event_data|crew_memory|executive_nudge)(?:\b[^>]*>|\b|$)/gi;
+const RESERVED_FRAMING_TAG_RE = /<[\s]{0,16}\/?[\s]{0,16}(?:untrusted_external_human_data|untrusted_cross_effort_data|untrusted_event_data|crew_memory|executive_nudge)(?:\b[^<>]{0,512}>|\b|$)/gi;
 
 // Crew / TinFoil / sibling persona wire-tag prefixes neutralized inside untrusted payloads.
 const WIRE_TAG_PREFIX_RE = /^(?:crew|tinfoil|neckbeard|edgelord|redline|rainmaker|vibes|dynamic|flashmob|safe-gate|safegate|sloptimize|soupnazi|benchmark|persona|enclave|handoff)(?:[-_\u2010-\u2015\u2212][a-z0-9_-]*|\b)/i;
@@ -246,11 +246,18 @@ function isSecretLiteralString(raw) {
   return null;
 }
 
+const MAX_CONFIG_NODES = 50000;
+
 // Walks the entire config object to detect prototype keys, NULs, forbidden secret fields,
 // literal env values, or embedded secret literals in any string field (INV-16).
-function scanConfigForSecrets(node, errors, pathParts = [], depth = 0) {
+function scanConfigForSecrets(node, errors, pathParts = [], depth = 0, state = { seen: new WeakSet(), visited: 0 }) {
   if (depth > MAX_CONFIG_DEPTH) {
     addError(errors, 'INVALID_CONFIG', `Connector config exceeds maximum nesting depth (${MAX_CONFIG_DEPTH})`);
+    return;
+  }
+  state.visited += 1;
+  if (state.visited > MAX_CONFIG_NODES) {
+    addError(errors, 'INVALID_CONFIG', `Connector config exceeds maximum node count (${MAX_CONFIG_NODES})`);
     return;
   }
   if (node === null || node === undefined) return;
@@ -268,67 +275,78 @@ function scanConfigForSecrets(node, errors, pathParts = [], depth = 0) {
     return;
   }
 
-  if (Array.isArray(node)) {
-    for (let i = 0; i < node.length; i += 1) {
-      scanConfigForSecrets(node[i], errors, pathParts.concat(String(i)), depth + 1);
-    }
-    return;
-  }
-
   if (typeof node === 'object') {
-    for (const key of Object.keys(node)) {
-      if (PROTO_POLLUTION_KEYS.has(key)) {
-        addError(errors, 'INVALID_CONFIG', 'Forbidden prototype key in connector config');
-        continue;
-      }
-      if (key.includes('\0') || CONTROL_OR_BIDI_TEST_RE.test(key)) {
-        addError(errors, 'INVALID_CONFIG', 'Control or NUL character forbidden in connector config key');
-        continue;
+    if (state.seen.has(node)) {
+      addError(errors, 'INVALID_CONFIG', 'Circular reference detected in connector config');
+      return;
+    }
+    state.seen.add(node);
+    try {
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i += 1) {
+          if (state.visited > MAX_CONFIG_NODES) break;
+          scanConfigForSecrets(node[i], errors, pathParts.concat(String(i)), depth + 1, state);
+        }
+        return;
       }
 
-      const normKey = key.toLowerCase().replace(/[^a-z0-9_]/g, '');
-      const val = node[key];
+      for (const key of Object.keys(node)) {
+        if (state.visited > MAX_CONFIG_NODES) break;
+        if (PROTO_POLLUTION_KEYS.has(key)) {
+          addError(errors, 'INVALID_CONFIG', 'Forbidden prototype key in connector config');
+          continue;
+        }
+        if (key.includes('\0') || CONTROL_OR_BIDI_TEST_RE.test(key)) {
+          addError(errors, 'INVALID_CONFIG', 'Control or NUL character forbidden in connector config key');
+          continue;
+        }
 
-      if (FORBIDDEN_SECRET_CONFIG_KEYS.has(normKey)) {
-        // Reject any non-empty value placed in a secret-bearing field (INV-16).
-        const isEmpty = val === undefined || val === null || val === '' ||
-          (Array.isArray(val) && val.length === 0) ||
-          (isPlainObject(val) && Object.keys(val).length === 0);
-        if (!isEmpty) {
+        const normKey = key.toLowerCase().replace(/[^a-z0-9_]/g, '');
+        const val = node[key];
+
+        if (FORBIDDEN_SECRET_CONFIG_KEYS.has(normKey)) {
+          // Reject any non-empty value placed in a secret-bearing field (INV-16).
+          const isEmpty = val === undefined || val === null || val === '' ||
+            (Array.isArray(val) && val.length === 0) ||
+            (isPlainObject(val) && Object.keys(val).length === 0);
+          if (!isEmpty) {
+            addError(
+              errors,
+              'INV16_SECRET_LITERAL',
+              `Forbidden credential field "${safeErrorLabel(key, 32)}" rejected (INV-16: declare env var names in requiredEnvVars only)`
+            );
+            continue;
+          }
+        }
+
+        // Reject inline `env: { VAR: "literal-secret" }` maps (env var names only!).
+        if (normKey === 'env' && isPlainObject(val)) {
+          const entries = Object.entries(val);
+          if (entries.length > 0) {
+            addError(
+              errors,
+              'INV16_SECRET_LITERAL',
+              'Inline "env" value map rejected (INV-16: list env var names in requiredEnvVars/optionalEnvVars only)'
+            );
+            continue;
+          }
+        }
+
+        // Check the key name itself against secret literals
+        const keyKind = isSecretLiteralString(key);
+        if (keyKind) {
           addError(
             errors,
             'INV16_SECRET_LITERAL',
-            `Forbidden credential field "${safeErrorLabel(key, 32)}" rejected (INV-16: declare env var names in requiredEnvVars only)`
+            `Embedded secret or sensitive literal (${keyKind}) rejected in config key (INV-16)`
           );
           continue;
         }
-      }
 
-      // Reject inline `env: { VAR: "literal-secret" }` maps (env var names only!).
-      if (normKey === 'env' && isPlainObject(val)) {
-        const entries = Object.entries(val);
-        if (entries.length > 0) {
-          addError(
-            errors,
-            'INV16_SECRET_LITERAL',
-            'Inline "env" value map rejected (INV-16: list env var names in requiredEnvVars/optionalEnvVars only)'
-          );
-          continue;
-        }
+        scanConfigForSecrets(val, errors, pathParts.concat(key), depth + 1, state);
       }
-
-      // Check the key name itself against secret literals
-      const keyKind = isSecretLiteralString(key);
-      if (keyKind) {
-        addError(
-          errors,
-          'INV16_SECRET_LITERAL',
-          `Embedded secret or sensitive literal (${keyKind}) rejected in config key (INV-16)`
-        );
-        continue;
-      }
-
-      scanConfigForSecrets(val, errors, pathParts.concat(key), depth + 1);
+    } finally {
+      state.seen.delete(node);
     }
   }
 }
@@ -625,7 +643,8 @@ function sanitizeSourceAttr(rawSource) {
   if (!stripped) return 'external-advisory';
   const cleaned = stripped
     .replace(SAFE_SOURCE_CHARS_RE, '_')
-    .replace(/^_+|_+$/g, '')
+    .replace(/^_+/, '')
+    .replace(/(?<!_)_+$/, '')
     .slice(0, 64);
   if (!cleaned || findSensitiveMatch(cleaned) || containsUuid(cleaned)) {
     return 'external-advisory';
@@ -659,7 +678,7 @@ function neutralizeReservedFramingTags(input) {
     current = nextDirect;
 
     // Catch homoglyph-obfuscated angle-bracket tags (e.g. Cyrillic `е` in `</untrustеd_external_human_data>`)
-    const nextHomoglyph = current.replace(/<\s*\/?\s*([^\s<>\/]+)(?:[^>]*>|\b|$)/g, (full, rawName) => {
+    const nextHomoglyph = current.replace(/<[\s]{0,16}\/?[\s]{0,16}([^\s<>\/]{1,64})(?:[^<>]{0,512}>|\b|$)/g, (full, rawName) => {
       const foldedName = foldHomoglyphsNfkc(rawName).toLowerCase();
       if (RESERVED_FRAMING_TAG_SET.has(foldedName)) {
         totalRemoved += 1;

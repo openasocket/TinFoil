@@ -99,7 +99,7 @@ function extractPackageNameFromText(...texts) {
     for (const re of [SARIF_PKG_LABEL_RE, SARIF_PKG_QUOTED_RE, SARIF_PKG_AT_VER_RE]) {
       const m = raw.match(re);
       if (m && m[1]) {
-        const norm = normalizePackageName(m[1].replace(/[.,;:]+$/, ''));
+        const norm = normalizePackageName(m[1].replace(/(?<![.,;:])[.,;:]+$/, ''));
         if (norm) return norm;
       }
     }
@@ -143,7 +143,7 @@ function normalizeSarifUri(rawUri, repoRoot = null, originalUriBaseIds = null, u
     const baseEntry = originalUriBaseIds[uriBaseId];
     const baseUri = baseEntry && typeof baseEntry.uri === 'string' ? baseEntry.uri.trim() : '';
     if (baseUri && !/^https?:\/\//i.test(baseUri)) {
-      const joined = `${baseUri.replace(/\/+$/, '')}/${s.replace(/^\/+/, '')}`;
+      const joined = `${baseUri.replace(/(?<!\/)\/+$/, '')}/${s.replace(/^\/+/, '')}`;
       const fromBase = normalizeIngestFilePath(joined, repoRoot);
       if (fromBase) return { file: fromBase, route: '' };
     }

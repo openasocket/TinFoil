@@ -24,6 +24,7 @@ const path = require('path');
 const {
   assertJsonDepth,
   assertNotSymlinkIfExists,
+  dirIdentityKey,
   isPlainObject,
   readRegularFileBounded,
   resolveContainedPath,
@@ -34,6 +35,10 @@ const { analyzeFileSecuritySignals, toRepoRelPath } = require('./attack-graph');
 
 const MAX_FILES_SCANNED = 600;
 const MAX_SOURCE_FILE_BYTES = 512 * 1024; // 512 KiB per source file
+const MAX_TOTAL_SOURCE_BYTES = 32 * 1024 * 1024; // 32 MiB total scanned budget
+const MAX_WALK_DEPTH = 32;
+const DEFAULT_DEADLINE_MS = 30000;
+const MINIFIED_FILE_RE = /\.(?:min|bundle)\.(?:js|mjs|cjs|ts|css)$/i;
 const MAX_MANIFEST_BYTES = 512 * 1024;    // 512 KiB per manifest
 const MAX_MANIFESTS_PARSED = 128;
 const MAX_MANIFEST_SCAN_DEPTH = 6;
@@ -307,13 +312,36 @@ function stripPythonCommentsAndDocstrings(source) {
 // Safe Repo File Walking & Root Manifest Readers (Strictly Read-Only)
 // ---------------------------------------------------------------------------
 
-function walkRepoSourceFiles(canonRoot, maxFiles = MAX_FILES_SCANNED) {
+function isBinaryOrMinifiedText(content, relFile = '') {
+  if (MINIFIED_FILE_RE.test(relFile)) return true;
+  if (typeof content !== 'string' || content.length === 0) return false;
+  const nulIdx = content.indexOf('\0');
+  if (nulIdx >= 0 && nulIdx < 4096) return true;
+  if (content.length > 16384) {
+    let newlines = 0;
+    for (let i = 0; i < content.length; i += 1) {
+      if (content.charCodeAt(i) === 10) newlines += 1;
+    }
+    if (content.length / (newlines + 1) > 500) return true;
+  }
+  return false;
+}
+
+function walkRepoSourceFiles(canonRoot, maxFiles = MAX_FILES_SCANNED, options = {}) {
   const files = [];
   let skippedSymlinks = 0;
-  const stack = [canonRoot];
+  const maxDepth = Math.min(Math.max(1, Number(options.maxDepth) || MAX_WALK_DEPTH), 64);
+  const deadline = typeof options.deadline === 'number' ? options.deadline : Infinity;
+  const visitedDirs = new Set();
+  try {
+    const rootId = dirIdentityKey(fs.lstatSync(canonRoot));
+    if (rootId) visitedDirs.add(rootId);
+  } catch { /* ignore */ }
+  const stack = [{ dir: canonRoot, depth: 0 }];
 
   while (stack.length > 0 && files.length < maxFiles) {
-    const dir = stack.pop();
+    if (Date.now() > deadline) break;
+    const { dir, depth } = stack.pop();
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true })
@@ -323,7 +351,7 @@ function walkRepoSourceFiles(canonRoot, maxFiles = MAX_FILES_SCANNED) {
     }
     const subdirs = [];
     for (const ent of entries) {
-      if (files.length >= maxFiles) break;
+      if (files.length >= maxFiles || Date.now() > deadline) break;
       const full = path.join(dir, ent.name);
       let st;
       try {
@@ -334,9 +362,13 @@ function walkRepoSourceFiles(canonRoot, maxFiles = MAX_FILES_SCANNED) {
       }
       if (!st) continue;
       if (st.isDirectory()) {
-        if (SKIP_DIRS.has(ent.name)) continue;
-        subdirs.push(full);
+        if (SKIP_DIRS.has(ent.name) || depth >= maxDepth) continue;
+        const id = dirIdentityKey(st);
+        if (id && visitedDirs.has(id)) continue;
+        if (id) visitedDirs.add(id);
+        subdirs.push({ dir: full, depth: depth + 1 });
       } else if (st.isFile()) {
+        if (MINIFIED_FILE_RE.test(ent.name)) continue;
         const ext = path.extname(ent.name).toLowerCase();
         if (!CODE_EXTS.has(ext)) continue;
         const rel = toRepoRelPath(full, canonRoot);
@@ -354,12 +386,19 @@ function walkRepoSourceFiles(canonRoot, maxFiles = MAX_FILES_SCANNED) {
   return { files, skippedSymlinks };
 }
 
-function discoverRepoManifests(canonRoot, maxManifests = MAX_MANIFESTS_PARSED, maxDepth = MAX_MANIFEST_SCAN_DEPTH) {
+function discoverRepoManifests(canonRoot, maxManifests = MAX_MANIFESTS_PARSED, maxDepth = MAX_MANIFEST_SCAN_DEPTH, options = {}) {
   const manifestPaths = [];
   let skippedSymlinks = 0;
+  const deadline = typeof options.deadline === 'number' ? options.deadline : Infinity;
+  const visitedDirs = new Set();
+  try {
+    const rootId = dirIdentityKey(fs.lstatSync(canonRoot));
+    if (rootId) visitedDirs.add(rootId);
+  } catch { /* ignore */ }
   const stack = [{ dir: canonRoot, depth: 0 }];
 
   while (stack.length > 0 && manifestPaths.length < maxManifests) {
+    if (Date.now() > deadline) break;
     const { dir, depth } = stack.pop();
     let entries;
     try {
@@ -370,7 +409,7 @@ function discoverRepoManifests(canonRoot, maxManifests = MAX_MANIFESTS_PARSED, m
     }
     const subdirs = [];
     for (const ent of entries) {
-      if (manifestPaths.length >= maxManifests) break;
+      if (manifestPaths.length >= maxManifests || Date.now() > deadline) break;
       const full = path.join(dir, ent.name);
       let st;
       try {
@@ -383,6 +422,9 @@ function discoverRepoManifests(canonRoot, maxManifests = MAX_MANIFESTS_PARSED, m
       if (st.isDirectory()) {
         if (SKIP_DIRS.has(ent.name) || MANIFEST_SKIP_DIR_RE.test(ent.name)) continue;
         if (depth < maxDepth) {
+          const id = dirIdentityKey(st);
+          if (id && visitedDirs.has(id)) continue;
+          if (id) visitedDirs.add(id);
           subdirs.push({ dir: full, depth: depth + 1 });
         }
       } else if (st.isFile() && MANIFEST_FILENAMES.has(ent.name)) {
@@ -561,8 +603,8 @@ function parseRootManifests(canonRoot, extraDeclared = []) {
         continue;
       }
       const reqMatch = inRequireBlock
-        ? line.match(/^([A-Za-z0-9._-]+\.[A-Za-z0-9._/-]+)\s+\S+/)
-        : line.match(/^require\s+([A-Za-z0-9._-]+\.[A-Za-z0-9._/-]+)\s+\S+/);
+        ? line.match(/^([A-Za-z0-9_-]+\.[A-Za-z0-9._/-]+)\s+\S+/)
+        : line.match(/^require\s+([A-Za-z0-9_-]+\.[A-Za-z0-9._/-]+)\s+\S+/);
       if (reqMatch) {
         const norm = addDeclared(reqMatch[1]);
         if (norm) goModRequires.add(norm);
@@ -582,7 +624,7 @@ function parseRootManifests(canonRoot, extraDeclared = []) {
       if (secMatch) {
         section = secMatch[1].trim();
         subDepName = '';
-        const subDep = section.match(/^(?:(?:dev-|build-|workspace\.)?dependencies|target\..+\.dependencies)\.([A-Za-z0-9_-]+)$/);
+        const subDep = section.match(/^(?:(?:dev-|build-|workspace\.)?dependencies|target\.[^\r\n]{1,120}\.dependencies)\.([A-Za-z0-9_-]+)$/);
         if (subDep) {
           subDepName = subDep[1];
           const norm = addDeclared(subDepName);
@@ -612,7 +654,7 @@ function parseRootManifests(canonRoot, extraDeclared = []) {
         }
         continue;
       }
-      if (/^(?:(?:dev-|build-|workspace\.)?dependencies|target\..+\.dependencies)$/.test(section)) {
+      if (/^(?:(?:dev-|build-|workspace\.)?dependencies|target\.[^\r\n]{1,120}\.dependencies)$/.test(section)) {
         const kv = line.match(/^([A-Za-z0-9_-]+)\s*=\s*(.+)$/);
         if (kv) {
           const keyName = kv[1];
@@ -734,7 +776,7 @@ function extractJsTsExternalPackages(content, internalJsPackages = null) {
   const patterns = [
     /\brequire(?:\.resolve)?\s*\(\s*(['"`])([^'"`\r\n${}]{1,200})\1\s*\)/g,
     /\b(?:import|export)\s+(?:type\s+)?(?:[^;'"]{1,500}?)\s+from\s*(['"])([^'"\r\n]{1,200})\1/g,
-    /(?:^|[;\n])\s*import\s*(['"])([^'"\r\n]{1,200})\1/gm,
+    /(?:^|[;\n])[ \t]*import[ \t]*(['"])([^'"\r\n]{1,200})\1/gm,
     /\bimport\s*\(\s*(['"`])([^'"`\r\n${}]{1,200})\1\s*\)/g,
   ];
 
@@ -773,14 +815,14 @@ function extractPythonExternalPackages(content, internalPyModules = new Set(), r
   };
 
   // `from pkg.sub import name` (relative imports starting with `.` do not match `[A-Za-z_]`)
-  const fromRe = /^\s*from\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\b/gm;
+  const fromRe = /^[ \t]*from[ \t]+([A-Za-z_][A-Za-z0-9_.]*)[ \t]+import\b/gm;
   let m;
   while ((m = fromRe.exec(cleaned)) !== null) {
     recordMod(m[1]);
   }
 
   // `import pkg1, pkg2 as alias`
-  const importRe = /^\s*import\s+([A-Za-z0-9_.,\s]+?)(?:$|;)/gm;
+  const importRe = /^[ \t]*import[ \t]+([A-Za-z0-9_., \t]+?)(?:$|;)/gm;
   while ((m = importRe.exec(cleaned)) !== null) {
     const clause = m[1];
     for (const part of clause.split(',')) {
@@ -835,17 +877,17 @@ function extractGoExternalPackages(content, goModulePathOrList = '', goModRequir
   const cleaned = stripCStyleComments(content, { isGo: true });
   const pkgs = new Set();
 
-  const singleRe = /^\s*import\s+(?:(?:[A-Za-z_]\w*|\.|_)\s+)?["`]([^"`\r\n]{1,240})["`]/gm;
+  const singleRe = /^[ \t]*import[ \t]+(?:(?:[A-Za-z_]\w*|\.|_)[ \t]+)?["`]([^"`\r\n]{1,240})["`]/gm;
   let m;
   while ((m = singleRe.exec(cleaned)) !== null) {
     const pkg = normalizeGoModulePath(m[1], goModulePathOrList, goModRequires);
     if (pkg) pkgs.add(pkg);
   }
 
-  const blockRe = /^\s*import\s*\(([\s\S]{0,16384}?)\)/gm;
+  const blockRe = /^[ \t]*import[ \t]*\(([\s\S]{0,16384}?)\)/gm;
   while ((m = blockRe.exec(cleaned)) !== null) {
     const inner = m[1];
-    const lineRe = /^\s*(?:(?:[A-Za-z_]\w*|\.|_)\s+)?["`]([^"`\r\n]{1,240})["`]/gm;
+    const lineRe = /^[ \t]*(?:(?:[A-Za-z_]\w*|\.|_)[ \t]+)?["`]([^"`\r\n]{1,240})["`]/gm;
     let lm;
     while ((lm = lineRe.exec(inner)) !== null) {
       const pkg = normalizeGoModulePath(lm[1], goModulePathOrList, goModRequires);
@@ -861,7 +903,7 @@ function extractRustExternalPackages(content, internalRustModules = new Set(), c
   const localMods = new Set(internalRustModules);
 
   // Exclude modules declared directly inside this file (`mod foo;` or `mod foo {`)
-  const modDeclRe = /\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\b/g;
+  const modDeclRe = /\b(?:pub(?:\([A-Za-z0-9_:, \t]{0,64}\))?[ \t]+)?mod[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b/g;
   let mm;
   while ((mm = modDeclRe.exec(cleaned)) !== null) {
     localMods.add(mm[1]);
@@ -876,14 +918,14 @@ function extractRustExternalPackages(content, internalRustModules = new Set(), c
   };
 
   // `use crate_name::...;` / `pub use ::crate_name::...;`
-  const useRe = /\b(?:pub(?:\s*\([^)]*\))?\s+)?use\s+(?:::)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:::|;|\s+as\b)/g;
+  const useRe = /\b(?:pub(?:\([A-Za-z0-9_:, \t]{0,64}\))?[ \t]+)?use[ \t]+(?:::)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:::|;|[ \t]+as\b)/g;
   let m;
   while ((m = useRe.exec(cleaned)) !== null) {
     recordCrate(m[1]);
   }
 
   // Grouped root `use {serde::Deserialize, tokio::runtime};`
-  const groupUseRe = /\b(?:pub(?:\s*\([^)]*\))?\s+)?use\s+(?:::)?\{([^{}]{1,1000})\}/g;
+  const groupUseRe = /\b(?:pub(?:\([A-Za-z0-9_:, \t]{0,64}\))?[ \t]+)?use[ \t]+(?:::)?\{([^{}]{1,1000})\}/g;
   while ((m = groupUseRe.exec(cleaned)) !== null) {
     for (const part of m[1].split(',')) {
       const pm = part.trim().match(/^(?:::)?([A-Za-z_][A-Za-z0-9_]*)(?:::|\s+as\b|$)/);
@@ -1005,7 +1047,7 @@ function extractLocalFileImports(content, relFile, allFilesSet, contextOrGoMod =
     const patterns = [
       /\brequire(?:\.resolve)?\s*\(\s*(['"`])([^'"`\r\n${}]{1,200})\1\s*\)/g,
       /\b(?:import|export)\s+(?:type\s+)?(?:[^;'"]{1,500}?)\s+from\s*(['"])([^'"\r\n]{1,200})\1/g,
-      /(?:^|[;\n])\s*import\s*(['"])([^'"\r\n]{1,200})\1/gm,
+      /(?:^|[;\n])[ \t]*import[ \t]*(['"])([^'"\r\n]{1,200})\1/gm,
       /\bimport\s*\(\s*(['"`])([^'"`\r\n${}]{1,200})\1\s*\)/g,
     ];
     for (const re of patterns) {
@@ -1023,7 +1065,7 @@ function extractLocalFileImports(content, relFile, allFilesSet, contextOrGoMod =
     }
   } else if (ext === '.py') {
     const cleaned = stripPythonCommentsAndDocstrings(content);
-    const pyFromRe = /^\s*from\s+(\.*[A-Za-z0-9_.]*)\s+import\s+([A-Za-z0-9_,\s*]+)/gm;
+    const pyFromRe = /^[ \t]*from[ \t]+(\.{1,16}[A-Za-z0-9_.]*|[A-Za-z_][A-Za-z0-9_.]*)[ \t]+import[ \t]+([A-Za-z0-9_, \t*]+)/gm;
     let m;
     while ((m = pyFromRe.exec(cleaned)) !== null) {
       const rawMod = m[1];
@@ -1046,7 +1088,7 @@ function extractLocalFileImports(content, relFile, allFilesSet, contextOrGoMod =
         }
       }
     }
-    const pyImportRe = /^\s*import\s+([A-Za-z0-9_.,\s]+?)(?:$|;)/gm;
+    const pyImportRe = /^[ \t]*import[ \t]+([A-Za-z0-9_., \t]+?)(?:$|;)/gm;
     while ((m = pyImportRe.exec(cleaned)) !== null) {
       for (const part of m[1].split(',')) {
         const modToken = part.trim().split(/\s+/)[0];
@@ -1091,7 +1133,7 @@ function extractLocalFileImports(content, relFile, allFilesSet, contextOrGoMod =
     const crateByIdent = new Map(cargoCrates.map((c) => [c.ident, c]));
 
     // Local `mod foo;` declarations (sibling file or Rust 2018 submodule dir)
-    const modDeclRe = /\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g;
+    const modDeclRe = /\b(?:pub(?:\([A-Za-z0-9_:, \t]{0,64}\))?[ \t]+)?mod[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*;/g;
     let m;
     while ((m = modDeclRe.exec(cleaned)) !== null) {
       const modName = m[1];
@@ -1356,9 +1398,19 @@ function buildPackageReachabilityIndex(repoRoot = process.cwd(), attackSurface =
     MAX_SOURCE_FILE_BYTES
   );
 
+  const maxTotalBytes = Math.min(
+    Math.max(maxFileBytes, Math.floor(Number(safeOptions.maxTotalBytes) || MAX_TOTAL_SOURCE_BYTES)),
+    MAX_TOTAL_SOURCE_BYTES
+  );
+  const timeoutMs = Math.max(100, Number(safeOptions.timeoutMs) || DEFAULT_DEADLINE_MS);
+  const deadline = Date.now() + timeoutMs;
+
   const canonRoot = fs.existsSync(repoRoot) ? fs.realpathSync(repoRoot) : path.resolve(repoRoot);
   const manifestInfo = parseRootManifests(canonRoot, safeOptions.declaredPackages);
-  const { files: walkedFiles, skippedSymlinks: walkSkippedSymlinks } = walkRepoSourceFiles(canonRoot, maxFiles);
+  const { files: walkedFiles, skippedSymlinks: walkSkippedSymlinks } = walkRepoSourceFiles(canonRoot, maxFiles, {
+    maxDepth: safeOptions.maxWalkDepth || MAX_WALK_DEPTH,
+    deadline,
+  });
   const allFilesSet = new Set(walkedFiles);
 
   const { internalPyModules, internalRustModules } = collectInternalModuleSets(
@@ -1403,7 +1455,9 @@ function buildPackageReachabilityIndex(repoRoot = process.cwd(), attackSurface =
   const byFileRaw = new Map();
   const filesByPackage = new Map();
 
+  let totalBytesRead = 0;
   for (const relFile of walkedFiles) {
+    if (Date.now() > deadline || totalBytesRead >= maxTotalBytes) break;
     let content = '';
     try {
       const info = resolveContainedPath(canonRoot, relFile, relFile);
@@ -1415,6 +1469,9 @@ function buildPackageReachabilityIndex(repoRoot = process.cwd(), attackSurface =
       else if (/exceeds max size/i.test(msg)) skippedOversize += 1;
       continue;
     }
+
+    totalBytesRead += Buffer.byteLength(content, 'utf8');
+    if (isBinaryOrMinifiedText(content, relFile)) continue;
 
     filesScanned += 1;
     fileContents.set(relFile, content);

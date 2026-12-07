@@ -42,7 +42,7 @@ function sha256Hex(str) {
 }
 
 function normalizeHostname(hostname) {
-  return String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  return String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/(?<!\.)\.+$/, '');
 }
 
 function parseIpv4Octets(ip) {

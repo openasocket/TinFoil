@@ -605,7 +605,7 @@ function buildDatasetSyncPlan({
   } catch (err) {
     const code = (err && err.code) || 'DATASET_INTEGRITY_ERROR';
     const safeMsg = String((err && err.message) || 'Dataset root integrity check failed')
-      .replace(/(?:[A-Za-z]:\\|\/)(?:[^\s:'"`<>|]+[/\\])+[^\s:'"`<>|]*/g, '<local-path>')
+      .replace(/(?:[A-Za-z]:\\|\/)(?:[^\s:'"`<>|/\\]+[/\\])+[^\s:'"`<>|]*/g, '<local-path>')
       .slice(0, 160);
     rootError = { code, message: safeMsg };
     inspection = {
@@ -1257,15 +1257,31 @@ function formatJsonReport(report, options = {}) {
   out = `${JSON.stringify(slim)}\n`;
   if (byteLen(out) <= maxBytes) return out;
 
-  // Step 3: Defensive hard-cap trim preserving summary & datasetSync within maxBytes
-  slim.truncated = true;
-  while (slim.results.length > 0 && byteLen(`${JSON.stringify(slim)}\n`) > maxBytes) {
-    slim.results.pop();
-  }
-  if (slim.datasetSync && Array.isArray(slim.datasetSync.notChecked)) {
-    while (slim.datasetSync.notChecked.length > 0 && byteLen(`${JSON.stringify(slim)}\n`) > maxBytes) {
-      slim.datasetSync.notChecked.pop();
+  // Step 3: Defensive hard-cap trim preserving summary & datasetSync within maxBytes (O(log N) binary search)
+  const shrinkJsonArray = (holder, key) => {
+    if (!holder || !Array.isArray(holder[key]) || holder[key].length === 0) return;
+    if (byteLen(`${JSON.stringify(slim)}\n`) <= maxBytes) return;
+    const orig = holder[key];
+    let lo = 0;
+    let hi = orig.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      holder[key] = orig.slice(0, mid);
+      if (byteLen(`${JSON.stringify(slim)}\n`) <= maxBytes) lo = mid;
+      else hi = mid - 1;
     }
+    let best = lo;
+    holder[key] = orig.slice(0, best);
+    while (best > 0 && byteLen(`${JSON.stringify(slim)}\n`) > maxBytes) {
+      best -= 1;
+      holder[key] = orig.slice(0, best);
+    }
+  };
+
+  slim.truncated = true;
+  shrinkJsonArray(slim, 'results');
+  if (slim.datasetSync && Array.isArray(slim.datasetSync.notChecked)) {
+    shrinkJsonArray(slim.datasetSync, 'notChecked');
   }
   if (slim.datasetSync && byteLen(`${JSON.stringify(slim)}\n`) > maxBytes) {
     if (typeof slim.datasetSync.crewBinary === 'string' && slim.datasetSync.crewBinary.length > 64) {
@@ -1281,9 +1297,7 @@ function formatJsonReport(report, options = {}) {
         ...(r.mirrorStatus ? { mirrorStatus: r.mirrorStatus } : {}),
         ...(r.errorCode ? { errorCode: r.errorCode } : {}),
       }));
-      while (slim.datasetSync.results.length > 0 && byteLen(`${JSON.stringify(slim)}\n`) > maxBytes) {
-        slim.datasetSync.results.pop();
-      }
+      shrinkJsonArray(slim.datasetSync, 'results');
     }
   }
   if (slim.datasetSync && byteLen(`${JSON.stringify(slim)}\n`) > maxBytes) {

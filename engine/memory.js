@@ -57,7 +57,7 @@ function saveMemoryDoc(doc, env = process.env) {
   const violation = checkCrewStoreJson(doc);
   if (violation) {
     const err = new Error(
-      `RT-GATE-01 rejected TinFoil memory write (${violation.kind} at ${violation.path}): never store URLs, IPs, emails, local paths, or secrets in memory`
+      `RT-GATE-01 rejected TinFoil memory write (${violation}): never store URLs, IPs, emails, local paths, or secrets in memory`
     );
     err.code = 'MEMORY_CENSORSHIP_VIOLATION';
     err.exitCode = 2;

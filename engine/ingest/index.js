@@ -30,7 +30,7 @@ function detectFormat(rawText, hint = '') {
     if (/<issues\b/i.test(trimmed) && /<issue\b/i.test(trimmed)) return 'burp';
     if (/<OWASPZAPReport\b|<alertitem\b/i.test(trimmed)) return 'zap';
     if (/<niktoscan\b|<scandetails\b/i.test(trimmed)) return 'nikto';
-    if (/<report\b[^>]*type\s*=\s*["']security["']|<vulnerabilities\b/i.test(trimmed)) return 'wapiti';
+    if (/<report\b[^<>]{0,512}type\s*=\s*["']security["']|<vulnerabilities\b/i.test(trimmed)) return 'wapiti';
     if (/<testsuite\b|<testsuites\b/i.test(trimmed)) {
       return /schemathesis/i.test(trimmed) ? 'schemathesis' : 'test-receipt';
     }
@@ -43,12 +43,12 @@ function detectFormat(rawText, hint = '') {
     }
     if (/"template-id"\s*:/.test(trimmed)) return 'nuclei';
     if (/"DetectorName"\s*:/.test(trimmed) && (/"SourceMetadata"\s*:/.test(trimmed) || /"DetectorType"\s*:/.test(trimmed))) return 'trufflehog';
-    if (/"results"\s*:\s*\[/.test(trimmed) && (/"test_id"\s*:/.test(trimmed) || /"issue_severity"\s*:/.test(trimmed) || /"generated_at"\s*:[\s\S]*"metrics"\s*:/.test(trimmed))) return 'bandit';
-    if (/"@programName"\s*:\s*"[^"]*ZAP"|"site"\s*:\s*[\[{]|"sites"\s*:\s*\[/i.test(trimmed)) return 'zap';
+    if (/"results"\s*:\s*\[/.test(trimmed) && (/"test_id"\s*:/.test(trimmed) || /"issue_severity"\s*:/.test(trimmed) || (/"generated_at"\s*:/.test(trimmed) && /"metrics"\s*:/.test(trimmed)))) return 'bandit';
+    if (/"@programName"\s*:\s*"[^"\r\n]{0,128}ZAP"|"site"\s*:\s*[\[{]|"sites"\s*:\s*\[/i.test(trimmed)) return 'zap';
     if (/"bomFormat"\s*:\s*"CycloneDX"|"spdxVersion"\s*:/.test(trimmed)) return 'sbom';
     if (/"SchemaVersion"\s*:\s*2/.test(trimmed) && /"Results"\s*:\s*\[/.test(trimmed)) return 'sbom';
-    if (/"matches"\s*:\s*\[/.test(trimmed) && (/"descriptor"\s*:[\s\S]*"grype"/i.test(trimmed) || (/"vulnerability"\s*:/.test(trimmed) && /"artifact"\s*:/.test(trimmed)))) return 'sbom';
-    if (/"commandline"\s*:.*ffuf|"config"\s*:.*"fuzz"/i.test(trimmed)) return 'ffuf';
+    if (/"matches"\s*:\s*\[/.test(trimmed) && ((/"descriptor"\s*:/.test(trimmed) && /"grype"/i.test(trimmed)) || (/"vulnerability"\s*:/.test(trimmed) && /"artifact"\s*:/.test(trimmed)))) return 'sbom';
+    if ((/"commandline"\s*:/.test(trimmed) && /ffuf/i.test(trimmed)) || (/"config"\s*:/.test(trimmed) && /"fuzz"/i.test(trimmed))) return 'ffuf';
     if (/"results"\s*:\s*\[/.test(trimmed) && /"words"\s*:/.test(trimmed) && /"status"\s*:/.test(trimmed)) return 'ffuf';
     if (/"poc_type"\s*:|"inject_type"\s*:|"dalfox_version"\s*:/.test(trimmed)) return 'dalfox';
     if (/"findings"\s*:\s*\[/.test(trimmed) && /"meta"\s*:\s*\{/.test(trimmed) && !/"schemaVersion"\s*:/.test(trimmed)) return 'dalfox';
@@ -61,10 +61,10 @@ function detectFormat(rawText, hint = '') {
     return 'sarif';
   }
 
-  if (/^\s*\{[^\r\n]*"template-id"\s*:/m.test(trimmed)) {
+  if (/^[ \t]*\{[^\r\n]{0,4096}"template-id"[ \t]*:/m.test(trimmed)) {
     return 'nuclei';
   }
-  if (/^\s*\{[^\r\n]*"DetectorName"\s*:/m.test(trimmed)) {
+  if (/^[ \t]*\{[^\r\n]{0,4096}"DetectorName"[ \t]*:/m.test(trimmed)) {
     return 'trufflehog';
   }
   if (/Parameter:\s*[^\s(]+\s*\(/i.test(trimmed) || /back-end DBMS:/i.test(trimmed) || /^"?Target URL"?\s*,\s*"?Place"?\s*,\s*"?Parameter"?/im.test(trimmed)) {

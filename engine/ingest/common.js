@@ -118,7 +118,7 @@ function normalizeAdvisoryIds(rawListOrText) {
     while ((m = ADVISORY_SCAN_RE.exec(str)) !== null) {
       let token = m[1].toUpperCase();
       if (token.startsWith('OSV-')) {
-        token = token.replace(/-+$/g, '');
+        token = token.replace(/(?<!-)-+$/, '');
         const suffix = token.slice(4);
         if (!suffix || !/\d/.test(suffix) || /^OSV-SCANNER(?:[-]|$)/.test(token)) {
           continue;
@@ -467,27 +467,52 @@ function decodeXmlEntities(text) {
     .replace(/&amp;/g, '&');
 }
 
+// Linear O(N) XML comment stripper (avoids quadratic backtracking on unclosed `<!--`).
 function stripXmlComments(text) {
-  return String(text || '').replace(/<!--[\s\S]*?-->/g, '');
+  const s = String(text || '');
+  if (!s.includes('<!--')) return s;
+  const parts = [];
+  let pos = 0;
+  while (pos < s.length) {
+    const start = s.indexOf('<!--', pos);
+    if (start === -1) {
+      parts.push(s.slice(pos));
+      break;
+    }
+    const end = s.indexOf('-->', start + 4);
+    if (end === -1) {
+      parts.push(s.slice(pos));
+      break;
+    }
+    if (start > pos) parts.push(s.slice(pos, start));
+    pos = end + 3;
+  }
+  return parts.join('');
 }
 
+// Linear O(N) CDATA + entity decoder (avoids quadratic backtracking on unclosed `<![CDATA[`).
 function decodeXmlText(rawInner) {
   const val = String(rawInner || '').trim();
   if (!val) return '';
   if (!val.includes('<![CDATA[')) return decodeXmlEntities(stripXmlComments(val));
   const parts = [];
-  let lastIdx = 0;
-  const cdataRe = /<!\[CDATA\[([\s\S]*?)\]\]>/g;
-  let cm;
-  while ((cm = cdataRe.exec(val)) !== null) {
-    if (cm.index > lastIdx) {
-      parts.push(decodeXmlEntities(stripXmlComments(val.slice(lastIdx, cm.index))));
+  let pos = 0;
+  while (pos < val.length) {
+    const start = val.indexOf('<![CDATA[', pos);
+    if (start === -1) {
+      parts.push(decodeXmlEntities(stripXmlComments(val.slice(pos))));
+      break;
     }
-    parts.push(cm[1]);
-    lastIdx = cm.index + cm[0].length;
-  }
-  if (lastIdx < val.length) {
-    parts.push(decodeXmlEntities(stripXmlComments(val.slice(lastIdx))));
+    const end = val.indexOf(']]>', start + 9);
+    if (end === -1) {
+      parts.push(decodeXmlEntities(stripXmlComments(val.slice(pos))));
+      break;
+    }
+    if (start > pos) {
+      parts.push(decodeXmlEntities(stripXmlComments(val.slice(pos, start))));
+    }
+    parts.push(val.slice(start + 9, end));
+    pos = end + 3;
   }
   return parts.join('');
 }
@@ -627,7 +652,7 @@ function extractXmlTagText(xml, tagName) {
 
 function parseXmlAttrs(attrStr) {
   const attrs = Object.create(null);
-  const re = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  const re = /(?<![A-Za-z0-9_:.-])([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
   let m;
   while ((m = re.exec(String(attrStr || ''))) !== null) {
     attrs[m[1]] = decodeXmlEntities(m[2] !== undefined ? m[2] : m[3]);

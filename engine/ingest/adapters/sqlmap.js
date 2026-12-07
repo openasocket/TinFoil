@@ -147,19 +147,18 @@ function ingestSqlmapText(rawText, options = {}) {
   const urlMatches = [...trimmed.matchAll(/(?:testing URL|target URL:?)\s+['"]?([^\s'"]+)/gi)];
   const paramMatches = [...trimmed.matchAll(/Parameter:\s*([^\s(]+)\s*\(([^\r\n]+?)\)\s*$/gim)];
 
+  let urlCursor = 0;
   for (let i = 0; i < paramMatches.length && findings.length < MAX_FINDINGS; i += 1) {
     const m = paramMatches[i];
     const startIdx = m.index;
     const endIdx = i + 1 < paramMatches.length ? paramMatches[i + 1].index : trimmed.length;
     const block = trimmed.slice(startIdx, endIdx);
-    const typeMatch = block.match(/^\s*Type:\s*([^\r\n]+)/im);
+    const typeMatch = block.match(/^[ \t]*Type:[ \t]*([^\r\n]+)/im);
 
-    let route = '';
-    for (const um of urlMatches) {
-      if (um.index <= startIdx) route = um[1];
-      else break;
+    while (urlCursor + 1 < urlMatches.length && urlMatches[urlCursor + 1].index <= startIdx) {
+      urlCursor += 1;
     }
-    if (!route && urlMatches.length > 0) route = urlMatches[0][1];
+    const route = urlMatches.length > 0 ? urlMatches[urlCursor][1] : '';
 
     findings.push(buildCanonicalFinding({
       title: `Confirmed SQL injection (${m[1]})`,

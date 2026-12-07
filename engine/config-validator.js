@@ -26,6 +26,7 @@ const {
   assertNoAncestorSymlinks,
   assertNoSymlinksInTree,
   assertNotSymlinkIfExists,
+  dirIdentityKey,
   readRegularFileBounded,
   resolveContainedPath,
   resolveCrewConfigDir,
@@ -34,6 +35,7 @@ const { normalizeRepoRelPath } = require('../lib/censor');
 
 const MAX_CONFIG_BYTES = 512 * 1024;
 const MAX_MIRROR_FILES = 10000;
+const MAX_WALK_DEPTH = 32;
 const REMOTE_URL_RE = /^https?:\/\//i;
 const ANY_URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 const MIRROR_TOOL_ALIASES = Object.freeze({
@@ -49,39 +51,51 @@ const REQUIRED_HEADLESS_CHROME_FLAGS = Object.freeze([
 const LOOPBACK_CDP_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
 // Forbidden Nuclei template protocol/execution blocks (block keys, flow-mapping keys, explicit `?` keys, quoted/escaped keys)
-const NUCLEI_FORBIDDEN_PROTOCOL_RE = /(?:^|[{\[,])\s*(?:-\s*|\?\s*)?['"]?(?:code|headless|javascript|file|websocket|dns|network|tcp|whois|ssl|workflows)['"]?\s*:/im;
-const NUCLEI_FORBIDDEN_EXPLICIT_OR_ESCAPED_KEY_RE = /(?:^\s*\?\s+|(?:^|[{\[,])\s*(?:-\s*|\?\s*)?"[^"\r\n]*\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})[^"\r\n]*"\s*:)/im;
-const NUCLEI_FORBIDDEN_INTERACTSH_RE = /\{\{\s*interactsh-url\s*\}\}|interactsh|\boast\.(?:pro|live|site|online|fun|me)\b/i;
+const NUCLEI_FORBIDDEN_PROTOCOL_RE = /(?:^|[{\[,])[ \t]*(?:-[ \t]*|\?[ \t]*)?['"]?(?:code|headless|javascript|file|websocket|dns|network|tcp|whois|ssl|workflows)['"]?[ \t]*:/im;
+const NUCLEI_FORBIDDEN_EXPLICIT_OR_ESCAPED_KEY_RE = /(?:^[ \t]*\?[ \t]+|(?:^|[{\[,])[ \t]*(?:-[ \t]*|\?[ \t]*)?"[^"\r\n]{0,512}\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})[^"\r\n]{0,512}"[ \t]*:)/im;
+const NUCLEI_FORBIDDEN_INTERACTSH_RE = /\{\{[ \t]*interactsh-url[ \t]*\}\}|interactsh|\boast\.(?:pro|live|site|online|fun|me)\b/i;
 // Hardcoded non-{{BaseURL}} URL in a Nuclei path/raw line (block items, flow arrays, raw request lines; strict host termination)
 const NUCLEI_EXTERNAL_URL_TAIL = 'https?:\\/\\/(?!127\\.0\\.0\\.1(?::\\d+)?(?:\\/|$|[\'"\\s,\\]\\}])|localhost(?::\\d+)?(?:\\/|$|[\'"\\s,\\]\\}])|\\[::1\\](?::\\d+)?(?:\\/|$|[\'"\\s,\\]\\}]))';
 const NUCLEI_PATH_EXTERNAL_URL_RE = new RegExp(
-  `(?:^\\s*-\\s*['"]?${NUCLEI_EXTERNAL_URL_TAIL}|(?:^|[{\\[,])\\s*['"]?path['"]?\\s*:[^\\r\\n]*${NUCLEI_EXTERNAL_URL_TAIL}|^\\s*['"]${NUCLEI_EXTERNAL_URL_TAIL}|^\\s*(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)\\s+${NUCLEI_EXTERNAL_URL_TAIL})`,
+  `(?:^[ \\t]*-[ \\t]*['"]?${NUCLEI_EXTERNAL_URL_TAIL}|(?:^|[{\\[,])[ \\t]*['"]?path['"]?[ \\t]*:[^\\r\\n]{0,1024}${NUCLEI_EXTERNAL_URL_TAIL}|^[ \\t]*['"]${NUCLEI_EXTERNAL_URL_TAIL}|^[ \\t]*(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)[ \\t]+${NUCLEI_EXTERNAL_URL_TAIL})`,
   'im'
 );
 
 // Forbidden command/script execution directives in generated configs
-const GENERAL_EXEC_DIRECTIVE_RE = /^\s*(?:-\s*)?['"]?(?:post[-_]?command|pre[-_]?command|exec[-_]?command|on[-_]?match[-_]?exec|shell[-_]?command|script[-_]?hook)['"]?\s*[:=]/im;
-const SQLMAP_FORBIDDEN_DIRECTIVE_RE = /^\s*(?:os[-_]?cmd|os[-_]?shell|os[-_]?pwn|os[-_]?smbrelay|os[-_]?bof|sql[-_]?shell|file[-_]?write|file[-_]?dest|priv[-_]?esc|reg[-_]?add|reg[-_]?del)\s*=/im;
-const REMOTE_INCLUDE_RE = /^\s*(?:-\s*)?['"]?(?:extends?|include|config[-_]?url|remote[-_]?rules?)['"]?\s*[:=]\s*['"]?https?:\/\//im;
+const GENERAL_EXEC_DIRECTIVE_RE = /^[ \t]*(?:-[ \t]*)?['"]?(?:post[-_]?command|pre[-_]?command|exec[-_]?command|on[-_]?match[-_]?exec|shell[-_]?command|script[-_]?hook)['"]?[ \t]*[:=]/im;
+const SQLMAP_FORBIDDEN_DIRECTIVE_RE = /^[ \t]*(?:os[-_]?cmd|os[-_]?shell|os[-_]?pwn|os[-_]?smbrelay|os[-_]?bof|sql[-_]?shell|file[-_]?write|file[-_]?dest|priv[-_]?esc|reg[-_]?add|reg[-_]?del)[ \t]*=/im;
+const REMOTE_INCLUDE_RE = /^[ \t]*(?:-[ \t]*)?['"]?(?:extends?|include|config[-_]?url|remote[-_]?rules?)['"]?[ \t]*[:=][ \t]*['"]?https?:\/\//im;
 
 function collectProtectedFiles({ neckbeard = null, vibesRiskByFile = null } = {}) {
   const protectedSet = new Set();
   if (neckbeard && neckbeard.boundaries) {
     const ext = neckbeard.boundaries.external;
     const intl = neckbeard.boundaries.internal;
-    const extractFiles = (node, target) => {
-      if (!node) return;
+    const extractFiles = (node, target, depth = 0, seen = new WeakSet(), budget = { count: 0 }) => {
+      if (!node || depth > 16 || budget.count >= 10000) return;
+      budget.count += 1;
       if (typeof node === 'string') {
         const rel = normalizeRepoRelPath(node);
         if (rel) target.add(rel);
-      } else if (Array.isArray(node)) {
-        for (const item of node) extractFiles(item, target);
       } else if (typeof node === 'object') {
-        if (typeof node.file === 'string') {
-          const rel = normalizeRepoRelPath(node.file);
-          if (rel) target.add(rel);
+        if (seen.has(node)) return;
+        seen.add(node);
+        if (Array.isArray(node)) {
+          for (const item of node) {
+            if (budget.count >= 10000) break;
+            extractFiles(item, target, depth + 1, seen, budget);
+          }
+        } else {
+          if (typeof node.file === 'string') {
+            const rel = normalizeRepoRelPath(node.file);
+            if (rel) target.add(rel);
+          }
+          for (const v of Object.values(node)) {
+            if (budget.count >= 10000) break;
+            extractFiles(v, target, depth + 1, seen, budget);
+          }
         }
-        for (const v of Object.values(node)) extractFiles(v, target);
+        seen.delete(node);
       }
     };
     const extFiles = new Set();
@@ -175,7 +189,7 @@ function validateGeneratedConfig(toolId, content, options = {}) {
       err.code = 'NUCLEI_EXTERNAL_URL';
       throw err;
     }
-    if (!/^\s*http\s*:/m.test(text)) {
+    if (!/^[ \t]*http[ \t]*:/m.test(text)) {
       const err = new Error('Nuclei template blocked: custom templates must define an explicit `http:` block');
       err.code = 'NUCLEI_MISSING_HTTP_BLOCK';
       throw err;
@@ -243,17 +257,33 @@ function validateConfigFileBeforeRun(toolId, targetPath, options = {}) {
 
   if (st.isDirectory()) {
     assertNoSymlinksInTree(raw, `${tool} config directory`);
-    const stack = [raw];
+    const visitedDirs = new Set();
+    const rootId = dirIdentityKey(st);
+    if (rootId) visitedDirs.add(rootId);
+    const stack = [{ dir: raw, depth: 0 }];
     let count = 0;
     while (stack.length > 0) {
-      const dir = stack.pop();
+      const { dir, depth } = stack.pop();
       const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1));
       for (const ent of entries) {
         const child = path.join(dir, ent.name);
-        assertNotSymlinkIfExists(child, `${tool} template ${ent.name}`);
-        if (ent.isDirectory()) {
-          stack.push(child);
-        } else if (ent.isFile() && /\.(?:ya?ml|json|toml|conf|tsv|txt)$/i.test(ent.name)) {
+        const childStat = assertNotSymlinkIfExists(child, `${tool} template ${ent.name}`);
+        if (childStat && childStat.isDirectory()) {
+          if (depth + 1 > MAX_WALK_DEPTH) {
+            const err = new Error(`Config directory for ${tool} exceeds max nesting depth (${MAX_WALK_DEPTH})`);
+            err.code = 'CONFIG_TOO_DEEP';
+            throw err;
+          }
+          const cid = dirIdentityKey(childStat);
+          if (cid && visitedDirs.has(cid)) continue;
+          if (cid) visitedDirs.add(cid);
+          stack.push({ dir: child, depth: depth + 1 });
+        } else if (childStat && childStat.isFile() && /\.(?:ya?ml|json|toml|conf|tsv|txt)$/i.test(ent.name)) {
+          if (count >= MAX_MIRROR_FILES) {
+            const err = new Error(`Config directory for ${tool} exceeds maximum file limit (${MAX_MIRROR_FILES})`);
+            err.code = 'MIRROR_TOO_MANY_FILES';
+            throw err;
+          }
           const text = readRegularFileBounded(child, MAX_CONFIG_BYTES, ent.name);
           validateGeneratedConfig(tool, text, options);
           count += 1;
@@ -380,24 +410,36 @@ function validatePinnedMirrorDir(toolId, dirPath, env = process.env, options = {
   const maxFiles = Number.isInteger(options.maxFiles) && options.maxFiles > 0
     ? Math.min(options.maxFiles, MAX_MIRROR_FILES)
     : MAX_MIRROR_FILES;
-  const stack = [contained.absPath];
+  const visitedDirs = new Set();
+  const rootId = dirIdentityKey(dirStat);
+  if (rootId) visitedDirs.add(rootId);
+  const stack = [{ dir: contained.absPath, depth: 0 }];
   let validatedFiles = 0;
   let validatedRuleFiles = 0;
   let scannedFiles = 0;
 
   while (stack.length > 0) {
-    const dir = stack.pop();
+    const { dir, depth } = stack.pop();
     const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1));
     for (const ent of entries) {
       const child = path.join(dir, ent.name);
+      let childStat;
       try {
-        assertNotSymlinkIfExists(child, `${tool} mirror entry ${ent.name}`);
+        childStat = assertNotSymlinkIfExists(child, `${tool} mirror entry ${ent.name}`);
       } catch (err) {
         throw wrapMirrorFsError(err, 'MIRROR_SYMLINK_REJECTED');
       }
-      if (ent.isDirectory()) {
-        stack.push(child);
-      } else if (ent.isFile()) {
+      if (childStat && childStat.isDirectory()) {
+        if (depth + 1 > MAX_WALK_DEPTH) {
+          const err = new Error(`Pinned mirror directory for ${tool} exceeds max nesting depth (${MAX_WALK_DEPTH})`);
+          err.code = 'MIRROR_INVALID_DIR';
+          throw err;
+        }
+        const cid = dirIdentityKey(childStat);
+        if (cid && visitedDirs.has(cid)) continue;
+        if (cid) visitedDirs.add(cid);
+        stack.push({ dir: child, depth: depth + 1 });
+      } else if (childStat && childStat.isFile()) {
         scannedFiles += 1;
         if (scannedFiles > maxFiles) {
           const err = new Error(`Pinned mirror directory for ${tool} exceeds maximum file limit (${maxFiles})`);

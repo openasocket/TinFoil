@@ -164,13 +164,19 @@ function hasDuplicateJsonKeys(raw) {
   return false;
 }
 
-function hasForbiddenProtoKeys(obj, depth = 0) {
-  if (depth > 8 || !obj || typeof obj !== 'object') return false;
-  for (const k of Object.keys(obj)) {
-    if (k === '__proto__' || k === 'constructor' || k === 'prototype') return true;
-    if (hasForbiddenProtoKeys(obj[k], depth + 1)) return true;
+function hasForbiddenProtoKeys(obj, depth = 0, seen = new WeakSet(), budget = { count: 0 }) {
+  if (depth > 8 || !obj || typeof obj !== 'object' || seen.has(obj) || budget.count >= 5000) return false;
+  seen.add(obj);
+  budget.count += 1;
+  try {
+    for (const k of Object.keys(obj)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') return true;
+      if (hasForbiddenProtoKeys(obj[k], depth + 1, seen, budget)) return true;
+    }
+    return false;
+  } finally {
+    seen.delete(obj);
   }
-  return false;
 }
 
 function isSafeRepoRelativePath(value) {

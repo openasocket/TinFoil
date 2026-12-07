@@ -27,6 +27,7 @@ const {
   assertNoAncestorSymlinks,
   assertNoSymlinksInTree,
   assertNotSymlinkIfExists,
+  dirIdentityKey,
   isPlainObject,
   readRegularFileBounded,
   resolveContainedPath,
@@ -35,6 +36,7 @@ const {
 const { redactEvidence, sanitizeText } = require('../lib/censor');
 const {
   MAX_CONFIG_BYTES,
+  MAX_MIRROR_FILES,
   validateConfigFileBeforeRun,
   validateGeneratedConfig,
 } = require('./config-validator');
@@ -893,19 +895,43 @@ function parseCweCapecJson(rawText, cweToCapec) {
 // Public API: resolvePinnedMirror
 // ---------------------------------------------------------------------------
 
+const MAX_MIRROR_WALK_DEPTH = 32;
+
 function collectMirrorFilesRecursive(dirPath, rootDir, out = []) {
-  const entries = fs.readdirSync(dirPath, { withFileTypes: true })
-    .sort((a, b) => (a.name < b.name ? -1 : 1));
-  for (const ent of entries) {
-    const child = path.join(dirPath, ent.name);
-    assertNotSymlinkIfExists(child, `mirror entry ${ent.name}`);
-    if (ent.isDirectory()) {
-      collectMirrorFilesRecursive(child, rootDir, out);
-    } else if (ent.isFile()) {
-      const relFromDataset = path.relative(rootDir, child).split(path.sep).join('/');
-      out.push({ absPath: child, relFromDataset, name: ent.name });
-    } else {
-      throw makeError('MIRROR_INVALID_ENTRY', `Refusing non-regular entry in mirror: ${ent.name}`);
+  const visitedDirs = new Set();
+  const rootStat = assertNotSymlinkIfExists(dirPath, 'mirror directory');
+  const rootId = dirIdentityKey(rootStat);
+  if (rootId) visitedDirs.add(rootId);
+
+  const stack = [{ dir: dirPath, depth: 0 }];
+  while (stack.length > 0) {
+    const { dir, depth } = stack.pop();
+    const entries = fs.readdirSync(dir, { withFileTypes: true })
+      .sort((a, b) => (a.name < b.name ? -1 : 1));
+    const subdirs = [];
+    for (const ent of entries) {
+      const child = path.join(dir, ent.name);
+      const childStat = assertNotSymlinkIfExists(child, `mirror entry ${ent.name}`);
+      if (childStat && childStat.isDirectory()) {
+        if (depth + 1 > MAX_MIRROR_WALK_DEPTH) {
+          throw makeError('MIRROR_INVALID_DIR', `Mirror directory exceeds max nesting depth (${MAX_MIRROR_WALK_DEPTH})`);
+        }
+        const cid = dirIdentityKey(childStat);
+        if (cid && visitedDirs.has(cid)) continue;
+        if (cid) visitedDirs.add(cid);
+        subdirs.push({ dir: child, depth: depth + 1 });
+      } else if (childStat && childStat.isFile()) {
+        if (out.length >= MAX_MIRROR_FILES) {
+          throw makeError('MIRROR_TOO_MANY_FILES', `Mirror directory exceeds maximum file limit (${MAX_MIRROR_FILES})`);
+        }
+        const relFromDataset = path.relative(rootDir, child).split(path.sep).join('/');
+        out.push({ absPath: child, relFromDataset, name: ent.name });
+      } else {
+        throw makeError('MIRROR_INVALID_ENTRY', `Refusing non-regular entry in mirror: ${ent.name}`);
+      }
+    }
+    for (let i = subdirs.length - 1; i >= 0; i -= 1) {
+      stack.push(subdirs[i]);
     }
   }
   return out;
@@ -1342,18 +1368,30 @@ function enforceSummaryByteBudget(payload, maxBytes = MAX_SUMMARY_BYTES) {
 
   out.truncated = true;
 
-  if (Array.isArray(out.results)) {
-    while (out.results.length > 0 && byteLen(out) > cap) {
-      out.results.pop();
-      out.includedCount = out.results.length;
+  const shrinkList = (key, onUpdate = null) => {
+    if (!Array.isArray(out[key]) || out[key].length === 0 || byteLen(out) <= cap) return;
+    const orig = out[key];
+    let lo = 0;
+    let hi = orig.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      out[key] = orig.slice(0, mid);
+      if (onUpdate) onUpdate(mid);
+      if (byteLen(out) <= cap) lo = mid;
+      else hi = mid - 1;
     }
-  }
+    let best = lo;
+    out[key] = orig.slice(0, best);
+    if (onUpdate) onUpdate(best);
+    while (best > 0 && byteLen(out) > cap) {
+      best -= 1;
+      out[key] = orig.slice(0, best);
+      if (onUpdate) onUpdate(best);
+    }
+  };
 
-  if (Array.isArray(out.notChecked)) {
-    while (out.notChecked.length > 0 && byteLen(out) > cap) {
-      out.notChecked.pop();
-    }
-  }
+  shrinkList('results', (n) => { out.includedCount = n; });
+  shrinkList('notChecked');
 
   if (isPlainObject(out.datasets) && byteLen(out) > cap) {
     const slim = {};

@@ -33,6 +33,7 @@ const {
 } = require('../lib/censor');
 const {
   assertNotSymlinkIfExists,
+  dirIdentityKey,
   readRegularFileBounded,
   resolveContainedPath,
   writeAtomicNoFollow,
@@ -40,6 +41,8 @@ const {
 
 const MAX_SCAN_FILES = 600;
 const MAX_READ_BYTES = 256 * 1024;
+const MAX_WALK_DEPTH = 32;
+const DEFAULT_WALK_DEADLINE_MS = 30000;
 const SKIP_DIRS = new Set([
   '.git', 'node_modules', 'target', 'dist', 'build', 'out', 'coverage', '.next', '.nuxt',
   '.venv', 'venv', '__pycache__', 'vendor', 'sources', 'eval-fixtures', '.local',
@@ -99,7 +102,7 @@ function buildExcludedDirMatchers(extraExcludeDirs = []) {
   if (Array.isArray(extraExcludeDirs)) {
     for (const raw of extraExcludeDirs) {
       if (typeof raw !== 'string') continue;
-      const clean = raw.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+|\/+$/g, '');
+      const clean = raw.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').replace(/(?<!\/)\/+$/, '');
       if (!clean || clean === '.' || clean === '..') continue;
       if (clean.includes('/')) {
         prefixes.push(clean);
@@ -198,10 +201,18 @@ function walkRepoFiles(repoRoot, limitOrOptions = MAX_SCAN_FILES) {
 
   // Breadth-first traversal so root manifests/Dockerfiles and top-level dirs are discovered before deep trees
   const files = [];
-  const queue = [canonicalRoot];
+  const maxDepth = Math.min(Math.max(1, Number(opts.maxDepth) || MAX_WALK_DEPTH), 64);
+  const deadline = Date.now() + Math.max(100, Number(opts.timeoutMs) || DEFAULT_WALK_DEADLINE_MS);
+  const visitedDirs = new Set();
+  try {
+    const rootId = dirIdentityKey(fs.lstatSync(canonicalRoot));
+    if (rootId) visitedDirs.add(rootId);
+  } catch { /* ignore */ }
+  const queue = [{ dir: canonicalRoot, depth: 0 }];
   let qIdx = 0;
   while (qIdx < queue.length && files.length < limit) {
-    const dir = queue[qIdx++];
+    if (Date.now() > deadline) break;
+    const { dir, depth } = queue[qIdx++];
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -211,14 +222,24 @@ function walkRepoFiles(repoRoot, limitOrOptions = MAX_SCAN_FILES) {
     entries.sort((a, b) => (a.name < b.name ? -1 : (a.name > b.name ? 1 : 0)));
     const subdirs = [];
     for (const ent of entries) {
-      if (files.length >= limit) break;
+      if (files.length >= limit || Date.now() > deadline) break;
       const abs = path.join(dir, ent.name);
-      if (ent.isSymbolicLink()) continue;
-      if (ent.isDirectory()) {
+      let st;
+      try {
+        st = fs.lstatSync(abs);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        if (depth >= maxDepth) continue;
         const relDir = normalizeRepoRelPath(path.relative(canonicalRoot, abs).replace(/\\/g, '/'));
         if (isDirExcluded(relDir, ent.name, matchers)) continue;
-        subdirs.push(abs);
-      } else if (ent.isFile()) {
+        const id = dirIdentityKey(st);
+        if (id && visitedDirs.has(id)) continue;
+        if (id) visitedDirs.add(id);
+        subdirs.push({ dir: abs, depth: depth + 1 });
+      } else if (st.isFile()) {
         const rel = normalizeRepoRelPath(path.relative(canonicalRoot, abs).replace(/\\/g, '/'));
         if (rel && !isRelPathExcluded(rel, matchers)) {
           files.push({ abs, rel, name: ent.name, ext: path.extname(ent.name).toLowerCase() });

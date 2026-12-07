@@ -13,6 +13,7 @@ const { isEnclaveMode, resolvePinnedMirror } = require('./datasets');
 const {
   assertNoSymlinksInTree,
   assertNotSymlinkIfExists,
+  dirIdentityKey,
   filterWindowsPathext,
   getHomeDir,
   readRegularFileBounded,
@@ -127,15 +128,30 @@ function validateNucleiTemplatePathRecursive(tplPath) {
   const st = assertNotSymlinkIfExists(tplPath, 'nuclei template path');
   if (!st || !st.isDirectory()) return;
   assertNoSymlinksInTree(tplPath, 'nuclei template directory');
-  const stack = [tplPath];
+  const visitedDirs = new Set();
+  const rootId = dirIdentityKey(st);
+  if (rootId) visitedDirs.add(rootId);
+  const stack = [{ dir: tplPath, depth: 0 }];
+  let scanned = 0;
   while (stack.length > 0) {
-    const dir = stack.pop();
+    const { dir, depth } = stack.pop();
     const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1));
     for (const ent of entries) {
       const child = path.join(dir, ent.name);
-      if (ent.isDirectory()) {
-        stack.push(child);
-      } else if (ent.isFile() && /\.(?:ya?ml)$/i.test(ent.name)) {
+      const childStat = assertNotSymlinkIfExists(child, `nuclei template ${ent.name}`);
+      if (childStat && childStat.isDirectory()) {
+        if (depth + 1 > 32) {
+          throw new Error('Nuclei template directory exceeds maximum nesting depth (32)');
+        }
+        const cid = dirIdentityKey(childStat);
+        if (cid && visitedDirs.has(cid)) continue;
+        if (cid) visitedDirs.add(cid);
+        stack.push({ dir: child, depth: depth + 1 });
+      } else if (childStat && childStat.isFile() && /\.(?:ya?ml)$/i.test(ent.name)) {
+        scanned += 1;
+        if (scanned > 10000) {
+          throw new Error('Nuclei template directory exceeds maximum file limit (10000)');
+        }
         validateConfigFileBeforeRun('nuclei', child, { requireExists: true });
       }
     }
