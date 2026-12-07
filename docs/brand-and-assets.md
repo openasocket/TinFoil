@@ -50,10 +50,10 @@ TinFoil ships **19 on-disk visual assets** (**6 SVGs** and **13 PNGs**):
 | `assets/petra-dark.png` | PNG `1024×1024` (RGBA) | High-resolution Paranoid Petra character portrait (dark theme) |
 | `assets/hero-dual.png` | PNG `1600×760` (RGBA) | Dual-persona hero illustration (Paranoid Pete & Paranoid Petra, light theme) |
 | `assets/hero-dual-dark.png` | PNG `1600×760` (RGBA) | Dual-persona hero illustration (Paranoid Pete & Paranoid Petra, dark theme) |
-| `assets/hero.png` | PNG `1376×768` (RGB) | Dark-terminal hero card showcasing TinFoil, the 3 Gates, and harness posture |
+| `assets/hero.png` | PNG `1376×768` (RGBA) | Dark-terminal hero card showcasing TinFoil, the 3 Gates, and harness posture |
 | `assets/gates.png` | PNG `1376×768` (RGB) | 3-pillar dark-terminal diagram of the 3 Gates + Remote DAST Attestation Lock |
 | `assets/pipeline.png` | PNG `1376×768` (RGB) | Visual diagram of `NeckBeard (.neckbeard.json)` ↔ `TinFoil (SAST/DAST/SARIF)` ↔ `/neckbeard-rerun` closed loop |
-| `assets/social-card.png` | PNG `1376×768` (RGB) | GitHub OpenGraph social preview card |
+| `assets/social-card.png` | PNG `1376×768` (RGBA) | GitHub OpenGraph social preview card |
 
 ### Packaging & Sync Distribution
 
