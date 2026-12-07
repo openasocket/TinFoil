@@ -11,7 +11,7 @@ const SEAL_PETRA_SVG_PATH = path.resolve(__dirname, '..', '..', 'assets', 'seal-
 
 function loadSealSvgSafe(svgPath = SEAL_SVG_PATH) {
   try {
-    const svg = readRegularFileBounded(svgPath, 64 * 1024, path.basename(String(svgPath || 'seal.svg')));
+    const svg = readRegularFileBounded(svgPath, 512 * 1024, path.basename(String(svgPath || 'seal.svg')));
     if (/<script\b|<foreignObject\b|\bon[a-z]+\s*=|javascript:/i.test(svg)) return '';
     return svg.trim();
   } catch {

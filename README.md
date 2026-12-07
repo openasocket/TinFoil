@@ -40,7 +40,7 @@
 
 | Default Persona: **Paranoid Pete** (`/tinfoil pete`) | Companion Persona: **Paranoid Petra** (`/tinfoil petra`) |
 | :---: | :---: |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/pete-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/pete.png"><img src="assets/pete.png" width="200" alt="Paranoid Pete — TinFoil"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/petra-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/petra.png"><img src="assets/petra.png" width="200" alt="Paranoid Petra — TinFoil"></picture> |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/pete-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/pete.png"><img src="assets/pete.png" width="200" alt="Paranoid Pete — TinFoil"></picture>&nbsp;&nbsp;<picture><source media="(prefers-color-scheme: dark)" srcset="assets/seal-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/seal-light.png"><img src="assets/seal.png" width="210" height="210" alt="TinFoil Paranoid Pete 3-Gate Verification Seal"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/petra-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/petra.png"><img src="assets/petra.png" width="200" alt="Paranoid Petra — TinFoil"></picture>&nbsp;&nbsp;<picture><source media="(prefers-color-scheme: dark)" srcset="assets/seal-petra-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/seal-petra-light.png"><img src="assets/seal-petra.png" width="210" height="210" alt="TinFoil Paranoid Petra 3-Gate Verification Seal"></picture> |
 | Default alter-ego (`"persona": "pete"`) · Round forensic frames, faceted foil watch cap, jeweler's loupe on the trench lapel. | Switchable alter-ego (`"persona": "petra"`) · Hexagonal forensic frames, faceted foil watch cap, cool deadpan verification gaze. |
 
 > [!IMPORTANT]
@@ -364,8 +364,16 @@ All brand assets live on disk under `assets/` with measured pixel dimensions (Hi
 | **Dual Persona Hero** | [`assets/hero-dual.png`](assets/hero-dual.png) | [`assets/hero-dual-dark.png`](assets/hero-dual-dark.png) | `1600×760` (HiDPI PNG) |
 | **Feature Diagrams & Social Card** | [`assets/hero.png`](assets/hero.png) · [`assets/pipeline.png`](assets/pipeline.png) · [`assets/gates.png`](assets/gates.png) · [`assets/social-card.png`](assets/social-card.png) | Dark obsidian terminal theme (`#0b0e0c`) | `1376×768` (HiDPI PNG) |
 | **Header Verification Badge** | [`assets/badge.svg`](assets/badge.svg) | Dark obsidian SVG | `456×28` (SVG) |
-| **Vector Emblem & Report Seals** | [`assets/logo.svg`](assets/logo.svg) · [`assets/seal.svg`](assets/seal.svg) · [`assets/seal-petra.svg`](assets/seal-petra.svg) | Dark obsidian SVG (`seal.svg` / `seal-petra.svg` with actual hero face + Crew Signal Compass embedded in `security-report.html`) | `256×256` (SVG) |
+| **Verification Seals (Dark Default)** | [`assets/seal-light.png`](assets/seal-light.png) / [`.svg`](assets/seal-light.svg) · [`assets/seal-pete-light.png`](assets/seal-pete-light.png) / [`.svg`](assets/seal-pete-light.svg) · [`assets/seal-petra-light.png`](assets/seal-petra-light.png) / [`.svg`](assets/seal-petra-light.svg) | [`assets/seal.png`](assets/seal.png) / [`.svg`](assets/seal.svg) (`seal-dark.*`, `seal-pete.*`, `seal-pete-dark.*`) · [`assets/seal-petra.png`](assets/seal-petra.png) / [`.svg`](assets/seal-petra.svg) (`seal-petra-dark.*`) | `512×512` (Unified Serrated Tax-Stamp Medallion · exact PNG/SVG parity; embedded in `security-report.html`) |
+| **Die-Cut Portrait Stickers** | [`assets/pete-sticker.png`](assets/pete-sticker.png) · [`assets/petra-sticker.png`](assets/petra-sticker.png) | Transparent RGBA monochrome comic-ink vinyl stickers (source for seal medallions) | `1024×1024` (HiDPI RGBA PNG) |
+| **Vector Emblem** | [`assets/logo.svg`](assets/logo.svg) | Dark obsidian SVG | `256×256` (SVG) |
 | **Compact Avatar Icons** | [`assets/icons/pete.svg`](assets/icons/pete.svg) · [`assets/icons/petra.svg`](assets/icons/petra.svg) | Dark obsidian SVG | `128×128` (SVG) |
+
+Rebuild all verification seals and die-cut stickers deterministically via [`scripts/build-assets.py`](scripts/build-assets.py):
+
+```bash
+npm run build:assets
+```
 
 ---
 

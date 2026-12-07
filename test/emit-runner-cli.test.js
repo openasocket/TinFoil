@@ -252,12 +252,22 @@ test('report.js: handles empty findings, mixed severities/verifications, missing
   fs.writeFileSync(goodSvg, '<svg viewBox="0 0 10 10"><circle r="5"/></svg>');
   assert.equal(loadSealSvgSafe(goodSvg), '<svg viewBox="0 0 10 10"><circle r="5"/></svg>');
 
-  // Persona-aware hero+Crew seals (Pete & Petra) embed cleanly with TINFOIL SCANNED + portrait + Crew mark
+  // Persona-aware 512x512 serrated tax-stamp verification seals (Pete & Petra, Dark default) embed cleanly
   const peteSeal = loadPersonaSealSvg('pete');
   const petraSeal = loadPersonaSealSvg('petra');
-  assert.ok(peteSeal.includes('TINFOIL SCANNED') && peteSeal.includes('data:image/png;base64,'), 'Pete seal must embed hero portrait and TINFOIL SCANNED text');
-  assert.ok(petraSeal.includes('TINFOIL SCANNED') && petraSeal.includes('data:image/png;base64,'), 'Petra seal must embed hero portrait and TINFOIL SCANNED text');
-  assert.notEqual(peteSeal, petraSeal, 'Pete and Petra seals should render distinct hero portraits');
+  assert.ok(
+    peteSeal.includes('viewBox="0 0 512 512"') &&
+      peteSeal.includes('3-Gate Verified') &&
+      peteSeal.includes('data:image/png;base64,'),
+    'Pete seal must be a 512x512 medallion SVG embedding the lossless PNG and 3-Gate Verified title'
+  );
+  assert.ok(
+    petraSeal.includes('viewBox="0 0 512 512"') &&
+      petraSeal.includes('3-Gate Verified') &&
+      petraSeal.includes('data:image/png;base64,'),
+    'Petra seal must be a 512x512 medallion SVG embedding the lossless PNG and 3-Gate Verified title'
+  );
+  assert.notEqual(peteSeal, petraSeal, 'Pete and Petra seals should render distinct portraits');
   assert.ok(emitSecurityReportHtml({ persona: 'pete' }).includes('Paranoid Pete Security Attestation Seal'));
   assert.ok(emitSecurityReportHtml({ persona: 'petra' }).includes('Paranoid Petra Security Attestation Seal'));
 });

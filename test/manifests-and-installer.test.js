@@ -452,3 +452,91 @@ test('scripts/install-tools.js forbids shell:true and shell pipes, and Chrome/CD
     }
   }
 });
+
+test('verification seals enforce unified 512x512 serrated tax-stamp standard, dark-identity polarity, exact PNG/SVG parity, and README <picture> embeds', () => {
+  const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const readPngMeta = (filePath) => {
+    const buf = fs.readFileSync(filePath);
+    assert.ok(buf.length >= 29 && buf.subarray(0, 8).equals(PNG_SIG), `${filePath} must be a valid PNG`);
+    assert.equal(buf.subarray(12, 16).toString('ascii'), 'IHDR', `${filePath} missing IHDR chunk`);
+    return {
+      buf,
+      width: buf.readUInt32BE(16),
+      height: buf.readUInt32BE(20),
+      bitDepth: buf[24],
+      colorType: buf[25],
+    };
+  };
+
+  // Canonical die-cut stickers exist as 1024x1024 RGBA PNGs
+  for (const sticker of ['pete-sticker.png', 'petra-sticker.png']) {
+    const meta = readPngMeta(path.join(ROOT, 'assets', sticker));
+    assert.equal(meta.width, 1024, `${sticker} width must be 1024`);
+    assert.equal(meta.height, 1024, `${sticker} height must be 1024`);
+    assert.equal(meta.colorType, 6, `${sticker} must be RGBA (colorType 6)`);
+  }
+
+  // All 9 seal stems (default dark + explicit dark/light + Pete & Petra dual-variant twins)
+  const sealStems = [
+    'seal',
+    'seal-dark',
+    'seal-light',
+    'seal-pete',
+    'seal-pete-dark',
+    'seal-pete-light',
+    'seal-petra',
+    'seal-petra-dark',
+    'seal-petra-light',
+  ];
+
+  const pngByStem = {};
+  const svgByStem = {};
+
+  for (const stem of sealStems) {
+    const pngPath = path.join(ROOT, 'assets', `${stem}.png`);
+    const svgPath = path.join(ROOT, 'assets', `${stem}.svg`);
+    assert.ok(fs.existsSync(pngPath), `missing assets/${stem}.png`);
+    assert.ok(fs.existsSync(svgPath), `missing assets/${stem}.svg`);
+
+    const meta = readPngMeta(pngPath);
+    assert.equal(meta.width, 512, `assets/${stem}.png must be 512px wide`);
+    assert.equal(meta.height, 512, `assets/${stem}.png must be 512px tall`);
+    assert.equal(meta.colorType, 6, `assets/${stem}.png must be RGBA (transparent outer canvas)`);
+
+    const svg = fs.readFileSync(svgPath, 'utf8');
+    assert.match(svg, /viewBox="0 0 512 512"/, `assets/${stem}.svg must declare viewBox="0 0 512 512"`);
+    assert.match(svg, /width="512"\s+height="512"/, `assets/${stem}.svg must declare width="512" height="512"`);
+    assert.equal(/<script\b|<foreignObject\b|\bon[a-z]+\s*=|javascript:/i.test(svg), false, `assets/${stem}.svg contains unsafe markup`);
+
+    // Exact PNG/SVG parity: embedded base64 payload matches paired PNG byte-for-byte
+    const b64Match = svg.match(/href="data:image\/png;base64,([A-Za-z0-9+/=]+)"/);
+    assert.ok(b64Match, `assets/${stem}.svg must embed lossless data:image/png;base64 payload`);
+    assert.equal(
+      Buffer.from(b64Match[1], 'base64').equals(meta.buf),
+      true,
+      `assets/${stem}.svg embedded image must match assets/${stem}.png byte-for-byte`
+    );
+
+    pngByStem[stem] = meta.buf;
+    svgByStem[stem] = svg;
+  }
+
+  // Dark-Identity Polarity Contract: default = DARK, light != dark, Pete != Petra
+  assert.equal(pngByStem['seal'].equals(pngByStem['seal-dark']), true, 'seal.png must equal seal-dark.png (dark-identity default)');
+  assert.equal(svgByStem['seal'], svgByStem['seal-dark'], 'seal.svg must equal seal-dark.svg (dark-identity default)');
+  assert.equal(pngByStem['seal-pete'].equals(pngByStem['seal-pete-dark']), true, 'seal-pete.png must equal seal-pete-dark.png');
+  assert.equal(pngByStem['seal-pete'].equals(pngByStem['seal-dark']), true, 'seal-pete.png must equal seal-dark.png');
+  assert.equal(pngByStem['seal-petra'].equals(pngByStem['seal-petra-dark']), true, 'seal-petra.png must equal seal-petra-dark.png');
+  assert.equal(pngByStem['seal-dark'].equals(pngByStem['seal-light']), false, 'seal-dark.png must differ from seal-light.png');
+  assert.equal(pngByStem['seal-petra-dark'].equals(pngByStem['seal-petra-light']), false, 'seal-petra-dark.png must differ from seal-petra-light.png');
+  assert.equal(pngByStem['seal-pete'].equals(pngByStem['seal-petra']), false, 'Pete and Petra seals must be distinct');
+
+  // README.md embeds adaptive dark/light <picture> seals for both Pete and Petra
+  const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+  assert.ok(readme.includes('srcset="assets/seal-dark.png"'), 'README.md must reference assets/seal-dark.png');
+  assert.ok(readme.includes('srcset="assets/seal-light.png"'), 'README.md must reference assets/seal-light.png');
+  assert.ok(readme.includes('src="assets/seal.png" width="210" height="210"'), 'README.md must render square 210x210 seal.png');
+  assert.ok(readme.includes('srcset="assets/seal-petra-dark.png"'), 'README.md must reference assets/seal-petra-dark.png');
+  assert.ok(readme.includes('srcset="assets/seal-petra-light.png"'), 'README.md must reference assets/seal-petra-light.png');
+  assert.ok(readme.includes('src="assets/seal-petra.png" width="210" height="210"'), 'README.md must render square 210x210 seal-petra.png');
+});

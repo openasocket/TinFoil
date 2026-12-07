@@ -56,6 +56,7 @@
     "sync": "node scripts/install-all.js",
     "install:all": "node scripts/install-all.js",
     "install:tools": "node scripts/install-tools.js",
-    "check:tools": "node scripts/install-tools.js --check --datasets --rules-sync"
+    "check:tools": "node scripts/install-tools.js --check --datasets --rules-sync",
+    "build:assets": "uv run --with pillow python3 scripts/build-assets.py"
   }
 }
