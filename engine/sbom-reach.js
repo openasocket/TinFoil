@@ -34,8 +34,22 @@ const { analyzeFileSecuritySignals, toRepoRelPath } = require('./attack-graph');
 
 const MAX_FILES_SCANNED = 600;
 const MAX_SOURCE_FILE_BYTES = 512 * 1024; // 512 KiB per source file
-const MAX_MANIFEST_BYTES = 512 * 1024;    // 512 KiB per root manifest
+const MAX_MANIFEST_BYTES = 512 * 1024;    // 512 KiB per manifest
+const MAX_MANIFESTS_PARSED = 128;
+const MAX_MANIFEST_SCAN_DEPTH = 6;
 const MAX_LOCAL_IMPORT_DEPTH = 8;
+
+const MANIFEST_FILENAMES = new Set([
+  'package.json',
+  'requirements.txt',
+  'requirements-dev.txt',
+  'pyproject.toml',
+  'go.mod',
+  'go.work',
+  'Cargo.toml',
+  'pnpm-workspace.yaml',
+]);
+const MANIFEST_SKIP_DIR_RE = /^(?:__tests__|tests?|spec|fixtures|mocks)$/i;
 
 const REACHABILITY_FACTORS = Object.freeze({
   unguardedEntry: 1.0,
@@ -340,6 +354,56 @@ function walkRepoSourceFiles(canonRoot, maxFiles = MAX_FILES_SCANNED) {
   return { files, skippedSymlinks };
 }
 
+function discoverRepoManifests(canonRoot, maxManifests = MAX_MANIFESTS_PARSED, maxDepth = MAX_MANIFEST_SCAN_DEPTH) {
+  const manifestPaths = [];
+  let skippedSymlinks = 0;
+  const stack = [{ dir: canonRoot, depth: 0 }];
+
+  while (stack.length > 0 && manifestPaths.length < maxManifests) {
+    const { dir, depth } = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+        .sort((a, b) => (a.name < b.name ? -1 : (a.name > b.name ? 1 : 0)));
+    } catch {
+      continue;
+    }
+    const subdirs = [];
+    for (const ent of entries) {
+      if (manifestPaths.length >= maxManifests) break;
+      const full = path.join(dir, ent.name);
+      let st;
+      try {
+        st = assertNotSymlinkIfExists(full, ent.name);
+      } catch {
+        skippedSymlinks += 1;
+        continue;
+      }
+      if (!st) continue;
+      if (st.isDirectory()) {
+        if (SKIP_DIRS.has(ent.name) || MANIFEST_SKIP_DIR_RE.test(ent.name)) continue;
+        if (depth < maxDepth) {
+          subdirs.push({ dir: full, depth: depth + 1 });
+        }
+      } else if (st.isFile() && MANIFEST_FILENAMES.has(ent.name)) {
+        const rel = toRepoRelPath(full, canonRoot);
+        if (rel) manifestPaths.push(rel);
+      }
+    }
+    for (let i = subdirs.length - 1; i >= 0; i -= 1) {
+      stack.push(subdirs[i]);
+    }
+  }
+
+  manifestPaths.sort((a, b) => {
+    const da = a.split('/').length;
+    const db = b.split('/').length;
+    if (da !== db) return da - db;
+    return a < b ? -1 : (a > b ? 1 : 0);
+  });
+  return { manifestPaths, skippedSymlinks };
+}
+
 function tryReadRootManifest(canonRoot, relName, counter) {
   try {
     const info = resolveContainedPath(canonRoot, relName, relName);
@@ -356,65 +420,83 @@ function tryReadRootManifest(canonRoot, relName, counter) {
 
 function parseRootManifests(canonRoot, extraDeclared = []) {
   const declared = new Set();
+  const extraDeclaredSet = new Set();
   const manifestsParsed = [];
   const manifestCounter = { skippedSymlinks: 0 };
   let goModulePath = '';
+  const goModules = []; // { dir, modulePath }
   const goModRequires = new Set();
   let cargoPackageName = '';
+  const cargoCrates = []; // { dir, name, ident }
   const cargoDeps = new Map(); // underscore_ident -> canonical Cargo dep name
+  const jsWorkspacePackages = new Map(); // normalized pkgName -> { dir, main }
+  const internalWorkspacePackages = new Set();
 
-  const addDeclared = (raw) => {
+  const addDeclared = (raw, isExtra = false) => {
     const norm = normalizePackageName(raw);
-    if (norm) declared.add(norm);
+    if (norm) {
+      declared.add(norm);
+      if (isExtra) extraDeclaredSet.add(norm);
+    }
     return norm;
   };
 
   if (Array.isArray(extraDeclared)) {
     for (const item of extraDeclared) {
-      if (typeof item === 'string') addDeclared(item);
+      if (typeof item === 'string') addDeclared(item, true);
       else if (item && typeof item === 'object' && typeof item.name === 'string') {
-        addDeclared(item.name);
+        addDeclared(item.name, true);
       }
     }
   }
 
-  // 1. package.json (Node / JS / TS)
-  const pkgJson = tryReadRootManifest(canonRoot, 'package.json', manifestCounter);
-  if (pkgJson) {
+  const { manifestPaths, skippedSymlinks: discoverSkippedSymlinks } = discoverRepoManifests(canonRoot);
+  manifestCounter.skippedSymlinks += discoverSkippedSymlinks;
+
+  const manifestDirOf = (relPath) => {
+    const d = path.posix.dirname(relPath);
+    return d === '.' ? '' : d;
+  };
+
+  const parsePackageJsonManifest = (manifestObj, dir) => {
     try {
-      const parsed = JSON.parse(pkgJson.text);
+      const parsed = JSON.parse(manifestObj.text);
       assertJsonDepth(parsed, 16);
-      if (isPlainObject(parsed)) {
-        manifestsParsed.push(pkgJson.relPath);
-        for (const section of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
-          if (isPlainObject(parsed[section])) {
-            for (const depName of Object.keys(parsed[section])) {
-              addDeclared(depName);
-            }
+      if (!isPlainObject(parsed)) return;
+      manifestsParsed.push(manifestObj.relPath);
+      if (dir && typeof parsed.name === 'string' && parsed.name.trim()) {
+        const pkgSelf = normalizePackageName(parsed.name.trim());
+        if (pkgSelf) {
+          const mainRel = typeof parsed.main === 'string'
+            ? parsed.main.trim().replace(/^\.\//, '')
+            : (typeof parsed.module === 'string' ? parsed.module.trim().replace(/^\.\//, '') : '');
+          jsWorkspacePackages.set(pkgSelf, { dir, main: mainRel });
+          internalWorkspacePackages.add(pkgSelf);
+        }
+      }
+      for (const section of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
+        if (isPlainObject(parsed[section])) {
+          for (const depName of Object.keys(parsed[section])) {
+            addDeclared(depName);
           }
         }
       }
     } catch { /* ignore malformed package.json */ }
-  }
+  };
 
-  // 2. requirements.txt / requirements-dev.txt (Python)
-  for (const reqFile of ['requirements.txt', 'requirements-dev.txt']) {
-    const req = tryReadRootManifest(canonRoot, reqFile, manifestCounter);
-    if (!req) continue;
-    manifestsParsed.push(req.relPath);
-    for (const rawLine of req.text.split(/\r?\n/)) {
+  const parseRequirementsManifest = (manifestObj) => {
+    manifestsParsed.push(manifestObj.relPath);
+    for (const rawLine of manifestObj.text.split(/\r?\n/)) {
       const line = rawLine.replace(/#.*$/, '').trim();
       if (!line || line.startsWith('-') || line.includes('://')) continue;
       const m = line.match(/^([A-Za-z0-9][A-Za-z0-9._-]{0,100})/);
       if (m) addDeclared(m[1]);
     }
-  }
+  };
 
-  // 3. pyproject.toml (Python PEP 621 & Poetry)
-  const pyproj = tryReadRootManifest(canonRoot, 'pyproject.toml', manifestCounter);
-  if (pyproj) {
-    manifestsParsed.push(pyproj.relPath);
-    const lines = pyproj.text.split(/\r?\n/);
+  const parsePyprojectManifest = (manifestObj) => {
+    manifestsParsed.push(manifestObj.relPath);
+    const lines = manifestObj.text.split(/\r?\n/);
     let section = '';
     let inDepsArray = false;
     for (const rawLine of lines) {
@@ -451,20 +533,23 @@ function parseRootManifests(canonRoot, extraDeclared = []) {
         if (kv && kv[1].toLowerCase() !== 'python') addDeclared(kv[1]);
       }
     }
-  }
+  };
 
-  // 4. go.mod (Go)
-  const goMod = tryReadRootManifest(canonRoot, 'go.mod', manifestCounter);
-  if (goMod) {
-    manifestsParsed.push(goMod.relPath);
-    const lines = goMod.text.split(/\r?\n/);
+  const parseGoModManifest = (manifestObj, dir) => {
+    manifestsParsed.push(manifestObj.relPath);
+    const lines = manifestObj.text.split(/\r?\n/);
     let inRequireBlock = false;
+    let modPath = '';
     for (const rawLine of lines) {
       const line = rawLine.replace(/\/\/.*$/, '').trim();
       if (!line) continue;
       const modMatch = line.match(/^module\s+(\S+)/);
       if (modMatch) {
-        goModulePath = modMatch[1].replace(/^["`]|["`]$/g, '');
+        modPath = modMatch[1].replace(/^["`]|["`]$/g, '');
+        if (!dir && !goModulePath) goModulePath = modPath;
+        goModules.push({ dir, modulePath: modPath });
+        const normMod = normalizePackageName(modPath);
+        if (normMod) internalWorkspacePackages.add(normMod);
         continue;
       }
       if (/^require\s*\($/.test(line)) {
@@ -483,51 +568,117 @@ function parseRootManifests(canonRoot, extraDeclared = []) {
         if (norm) goModRequires.add(norm);
       }
     }
-  }
+  };
 
-  // 5. Cargo.toml (Rust)
-  const cargoToml = tryReadRootManifest(canonRoot, 'Cargo.toml', manifestCounter);
-  if (cargoToml) {
-    manifestsParsed.push(cargoToml.relPath);
-    const lines = cargoToml.text.split(/\r?\n/);
+  const parseCargoTomlManifest = (manifestObj, dir) => {
+    manifestsParsed.push(manifestObj.relPath);
+    const lines = manifestObj.text.split(/\r?\n/);
     let section = '';
+    let subDepName = '';
     for (const rawLine of lines) {
       const line = rawLine.replace(/#.*$/, '').trim();
       if (!line) continue;
       const secMatch = line.match(/^\[([^\]]+)\]$/);
       if (secMatch) {
         section = secMatch[1].trim();
-        const subDep = section.match(/^(?:(?:dev-|build-|workspace\.)?dependencies)\.([A-Za-z0-9_-]+)$/);
+        subDepName = '';
+        const subDep = section.match(/^(?:(?:dev-|build-|workspace\.)?dependencies|target\..+\.dependencies)\.([A-Za-z0-9_-]+)$/);
         if (subDep) {
-          const norm = addDeclared(subDep[1]);
+          subDepName = subDep[1];
+          const norm = addDeclared(subDepName);
           if (norm) cargoDeps.set(norm.replace(/-/g, '_'), norm);
         }
         continue;
       }
       if (section === 'package') {
         const nameMatch = line.match(/^name\s*=\s*["']([A-Za-z0-9_-]+)["']/);
-        if (nameMatch) cargoPackageName = nameMatch[1];
+        if (nameMatch) {
+          const crateName = nameMatch[1];
+          if (!dir && !cargoPackageName) cargoPackageName = crateName;
+          cargoCrates.push({ dir, name: crateName, ident: crateName.replace(/-/g, '_') });
+          const normCrate = normalizePackageName(crateName);
+          if (normCrate) internalWorkspacePackages.add(normCrate);
+        }
         continue;
       }
-      if (/^(?:dev-|build-|workspace\.)?dependencies$/.test(section)) {
-        const kv = line.match(/^([A-Za-z0-9_-]+)\s*=/);
+      if (subDepName) {
+        const pkgAliasMatch = line.match(/^package\s*=\s*["']([A-Za-z0-9_-]+)["']/);
+        if (pkgAliasMatch) {
+          const realNorm = addDeclared(pkgAliasMatch[1]);
+          if (realNorm) {
+            cargoDeps.set(subDepName.replace(/-/g, '_'), realNorm);
+            cargoDeps.set(realNorm.replace(/-/g, '_'), realNorm);
+          }
+        }
+        continue;
+      }
+      if (/^(?:(?:dev-|build-|workspace\.)?dependencies|target\..+\.dependencies)$/.test(section)) {
+        const kv = line.match(/^([A-Za-z0-9_-]+)\s*=\s*(.+)$/);
         if (kv) {
-          const norm = addDeclared(kv[1]);
-          if (norm) cargoDeps.set(norm.replace(/-/g, '_'), norm);
+          const keyName = kv[1];
+          const rhs = kv[2];
+          const pkgMatch = rhs.match(/\bpackage\s*=\s*["']([A-Za-z0-9_-]+)["']/);
+          const targetName = pkgMatch ? pkgMatch[1] : keyName;
+          const norm = addDeclared(targetName);
+          if (norm) {
+            cargoDeps.set(keyName.replace(/-/g, '_'), norm);
+            cargoDeps.set(norm.replace(/-/g, '_'), norm);
+          }
         }
       }
     }
+  };
+
+  for (const relPath of manifestPaths) {
+    const manifestObj = tryReadRootManifest(canonRoot, relPath, manifestCounter);
+    if (!manifestObj) continue;
+    const base = path.posix.basename(relPath);
+    const dir = manifestDirOf(relPath);
+    if (base === 'package.json') {
+      parsePackageJsonManifest(manifestObj, dir);
+    } else if (base === 'requirements.txt' || base === 'requirements-dev.txt') {
+      parseRequirementsManifest(manifestObj);
+    } else if (base === 'pyproject.toml') {
+      parsePyprojectManifest(manifestObj);
+    } else if (base === 'go.mod') {
+      parseGoModManifest(manifestObj, dir);
+    } else if (base === 'Cargo.toml') {
+      parseCargoTomlManifest(manifestObj, dir);
+    } else if (base === 'go.work' || base === 'pnpm-workspace.yaml') {
+      manifestsParsed.push(manifestObj.relPath);
+    }
   }
 
+  // Exclude internal workspace packages/crates/modules from third-party declared & goModRequires sets
+  for (const internalPkg of internalWorkspacePackages) {
+    if (!extraDeclaredSet.has(internalPkg)) {
+      declared.delete(internalPkg);
+    }
+    goModRequires.delete(internalPkg);
+  }
+  for (const crate of cargoCrates) {
+    cargoDeps.delete(crate.ident);
+  }
+
+  if (!goModulePath && goModules.length > 0) {
+    goModulePath = goModules[0].modulePath;
+  }
+  goModules.sort((a, b) => b.modulePath.length - a.modulePath.length || (a.modulePath < b.modulePath ? -1 : 1));
+  cargoCrates.sort((a, b) => b.dir.length - a.dir.length || (a.dir < b.dir ? -1 : 1));
   manifestsParsed.sort();
+
   return {
     declared: [...declared].sort(),
     manifestsParsed,
     skippedSymlinks: manifestCounter.skippedSymlinks,
     goModulePath,
+    goModules,
     goModRequires: [...goModRequires].sort((a, b) => b.length - a.length || (a < b ? -1 : 1)),
     cargoPackageName,
+    cargoCrates,
     cargoDeps,
+    jsWorkspacePackages,
+    internalWorkspacePackages,
   };
 }
 
@@ -576,7 +727,7 @@ function normalizeJsPackageSpecifier(rawSpec) {
   return rootPkg;
 }
 
-function extractJsTsExternalPackages(content) {
+function extractJsTsExternalPackages(content, internalJsPackages = null) {
   const cleaned = stripCStyleComments(content);
   const pkgs = new Set();
 
@@ -592,22 +743,31 @@ function extractJsTsExternalPackages(content) {
     while ((m = re.exec(cleaned)) !== null) {
       const spec = m[2] !== undefined ? m[2] : m[1];
       const pkg = normalizeJsPackageSpecifier(spec);
-      if (pkg) pkgs.add(pkg);
+      if (!pkg) continue;
+      if (internalJsPackages && internalJsPackages.has(pkg)) continue;
+      pkgs.add(pkg);
     }
   }
 
   return [...pkgs].sort();
 }
 
-function extractPythonExternalPackages(content, internalPyModules = new Set()) {
+function extractPythonExternalPackages(content, internalPyModules = new Set(), relFile = '', allFilesSet = null) {
   const cleaned = stripPythonCommentsAndDocstrings(content);
   const pkgs = new Set();
 
   const recordMod = (rawMod) => {
-    const top = String(rawMod || '').trim().split('.')[0];
+    const cleanMod = String(rawMod || '').trim();
+    const top = cleanMod.split('.')[0];
     if (!top || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(top)) return;
     const lower = top.toLowerCase();
     if (PYTHON_STDLIB.has(lower) || internalPyModules.has(top) || internalPyModules.has(lower)) return;
+    if (allFilesSet && relFile) {
+      const resolvedFull = resolveLocalImport(cleanMod.replace(/\./g, '/'), relFile, allFilesSet);
+      if (resolvedFull && resolvedFull.endsWith('.py')) return;
+      const resolvedTop = resolveLocalImport(top, relFile, allFilesSet);
+      if (resolvedTop && resolvedTop.endsWith('.py')) return;
+    }
     const norm = normalizePackageName(top);
     if (norm) pkgs.add(norm);
   };
@@ -634,14 +794,19 @@ function extractPythonExternalPackages(content, internalPyModules = new Set()) {
   return [...pkgs].sort();
 }
 
-function normalizeGoModulePath(rawImport, goModulePath = '', goModRequires = []) {
+function normalizeGoModulePath(rawImport, goModulePathOrList = '', goModRequires = []) {
   const imp = String(rawImport || '').trim();
   if (!imp || imp.startsWith('.') || imp.startsWith('/')) return '';
   const segs = imp.split('/').filter(Boolean);
   if (segs.length === 0) return '';
   // Go third-party modules always carry a domain dot in the first path segment; stdlib never does.
   if (!segs[0].includes('.')) return '';
-  if (goModulePath && (imp === goModulePath || imp.startsWith(`${goModulePath}/`))) return '';
+  const internalMods = Array.isArray(goModulePathOrList)
+    ? goModulePathOrList.map((m) => (typeof m === 'string' ? m : (m && m.modulePath) || '')).filter(Boolean)
+    : (goModulePathOrList ? [String(goModulePathOrList)] : []);
+  for (const internalMod of internalMods) {
+    if (imp === internalMod || imp.startsWith(`${internalMod}/`)) return '';
+  }
 
   for (const mod of goModRequires) {
     if (imp === mod || imp.startsWith(`${mod}/`)) return mod;
@@ -666,14 +831,14 @@ function normalizeGoModulePath(rawImport, goModulePath = '', goModRequires = [])
   return normalizePackageName(candidate);
 }
 
-function extractGoExternalPackages(content, goModulePath = '', goModRequires = []) {
+function extractGoExternalPackages(content, goModulePathOrList = '', goModRequires = []) {
   const cleaned = stripCStyleComments(content, { isGo: true });
   const pkgs = new Set();
 
   const singleRe = /^\s*import\s+(?:(?:[A-Za-z_]\w*|\.|_)\s+)?["`]([^"`\r\n]{1,240})["`]/gm;
   let m;
   while ((m = singleRe.exec(cleaned)) !== null) {
-    const pkg = normalizeGoModulePath(m[1], goModulePath, goModRequires);
+    const pkg = normalizeGoModulePath(m[1], goModulePathOrList, goModRequires);
     if (pkg) pkgs.add(pkg);
   }
 
@@ -683,7 +848,7 @@ function extractGoExternalPackages(content, goModulePath = '', goModRequires = [
     const lineRe = /^\s*(?:(?:[A-Za-z_]\w*|\.|_)\s+)?["`]([^"`\r\n]{1,240})["`]/gm;
     let lm;
     while ((lm = lineRe.exec(inner)) !== null) {
-      const pkg = normalizeGoModulePath(lm[1], goModulePath, goModRequires);
+      const pkg = normalizeGoModulePath(lm[1], goModulePathOrList, goModRequires);
       if (pkg) pkgs.add(pkg);
     }
   }
@@ -738,13 +903,16 @@ function extractRustExternalPackages(content, internalRustModules = new Set(), c
 function extractExternalPackagesFromSource(content, relFile, context = {}) {
   const ext = path.posix.extname(String(relFile || '')).toLowerCase();
   if (JS_TS_EXTS.has(ext)) {
-    return extractJsTsExternalPackages(content);
+    return extractJsTsExternalPackages(content, context.internalJsPackages);
   }
   if (ext === '.py') {
-    return extractPythonExternalPackages(content, context.internalPyModules);
+    return extractPythonExternalPackages(content, context.internalPyModules, relFile, context.allFilesSet);
   }
   if (ext === '.go') {
-    return extractGoExternalPackages(content, context.goModulePath, context.goModRequires);
+    const goMods = (Array.isArray(context.goModules) && context.goModules.length > 0)
+      ? context.goModules
+      : context.goModulePath;
+    return extractGoExternalPackages(content, goMods, context.goModRequires);
   }
   if (ext === '.rs') {
     return extractRustExternalPackages(content, context.internalRustModules, context.cargoDeps);
@@ -766,13 +934,20 @@ function resolveLocalImport(rawSpec, fromRelFile, allFilesSet) {
     const clean = path.posix.normalize(rawSpec.replace(/\\/g, '/'));
     if (!clean.startsWith('..')) {
       candidates.push(clean);
-      const topDir = fromRelFile.split('/')[0];
-      if (topDir && topDir !== fromRelFile) {
-        candidates.push(path.posix.normalize(path.posix.join(topDir, clean)));
+      const fromDir = path.posix.dirname(fromRelFile);
+      if (fromDir && fromDir !== '.') {
+        const parts = fromDir.split('/');
+        for (let i = parts.length; i >= 1; i -= 1) {
+          const ancestor = parts.slice(0, i).join('/');
+          candidates.push(path.posix.normalize(path.posix.join(ancestor, clean)));
+        }
       }
     }
   }
+  const seen = new Set();
   for (const joined of candidates) {
+    if (seen.has(joined)) continue;
+    seen.add(joined);
     if (allFilesSet.has(joined)) return joined;
     for (const ext of LOCAL_RESOLVE_EXTS) {
       if (allFilesSet.has(joined + ext)) return joined + ext;
@@ -784,7 +959,40 @@ function resolveLocalImport(rawSpec, fromRelFile, allFilesSet) {
   return '';
 }
 
-function extractLocalFileImports(content, relFile, allFilesSet, goModulePath = '') {
+function resolveJsWorkspaceImport(rawSpec, jsWorkspacePackages, allFilesSet) {
+  if (!rawSpec || !jsWorkspacePackages || jsWorkspacePackages.size === 0) return '';
+  const rootPkg = normalizeJsPackageSpecifier(rawSpec);
+  if (!rootPkg || !jsWorkspacePackages.has(rootPkg)) return '';
+  const info = jsWorkspacePackages.get(rootPkg);
+  let spec = String(rawSpec).trim();
+  if (spec.startsWith('npm:')) spec = spec.slice(4);
+  const qIdx = spec.search(/[?#]/);
+  if (qIdx >= 0) spec = spec.slice(0, qIdx);
+  const subPath = spec.length > rootPkg.length && spec.startsWith(`${rootPkg}/`)
+    ? spec.slice(rootPkg.length + 1)
+    : '';
+  const candidates = [];
+  if (subPath) {
+    candidates.push(path.posix.join(info.dir, subPath));
+    candidates.push(path.posix.join(info.dir, 'src', subPath));
+    candidates.push(path.posix.join(info.dir, 'lib', subPath));
+  } else {
+    if (info.main) candidates.push(path.posix.join(info.dir, info.main));
+    candidates.push(path.posix.join(info.dir, 'index'));
+    candidates.push(path.posix.join(info.dir, 'src', 'index'));
+    candidates.push(path.posix.join(info.dir, 'lib', 'index'));
+  }
+  for (const cand of candidates) {
+    const resolved = resolveLocalImport(cand, '', allFilesSet);
+    if (resolved) return resolved;
+  }
+  return '';
+}
+
+function extractLocalFileImports(content, relFile, allFilesSet, contextOrGoMod = '') {
+  const ctx = (contextOrGoMod && typeof contextOrGoMod === 'object')
+    ? contextOrGoMod
+    : { goModulePath: String(contextOrGoMod || '') };
   const ext = path.posix.extname(relFile).toLowerCase();
   const targets = new Set();
   const tryAdd = (spec) => {
@@ -795,15 +1003,22 @@ function extractLocalFileImports(content, relFile, allFilesSet, goModulePath = '
   if (JS_TS_EXTS.has(ext)) {
     const cleaned = stripCStyleComments(content);
     const patterns = [
-      /\brequire\s*\(\s*(['"`])(\.[^'"`\r\n${}]{0,200})\1\s*\)/g,
-      /\b(?:import|export)\s+(?:type\s+)?(?:[^;'"]{1,500}?)\s+from\s*(['"])(\.[^'"\r\n]{0,200})\1/g,
-      /(?:^|[;\n])\s*import\s*(['"])(\.[^'"\r\n]{0,200})\1/gm,
-      /\bimport\s*\(\s*(['"`])(\.[^'"`\r\n${}]{0,200})\1\s*\)/g,
+      /\brequire(?:\.resolve)?\s*\(\s*(['"`])([^'"`\r\n${}]{1,200})\1\s*\)/g,
+      /\b(?:import|export)\s+(?:type\s+)?(?:[^;'"]{1,500}?)\s+from\s*(['"])([^'"\r\n]{1,200})\1/g,
+      /(?:^|[;\n])\s*import\s*(['"])([^'"\r\n]{1,200})\1/gm,
+      /\bimport\s*\(\s*(['"`])([^'"`\r\n${}]{1,200})\1\s*\)/g,
     ];
     for (const re of patterns) {
       let m;
       while ((m = re.exec(cleaned)) !== null) {
-        tryAdd(m[2]);
+        const spec = m[2] !== undefined ? m[2] : m[1];
+        if (!spec) continue;
+        if (spec.startsWith('.')) {
+          tryAdd(spec);
+        } else if (ctx.jsWorkspacePackages && ctx.jsWorkspacePackages.size > 0) {
+          const wsResolved = resolveJsWorkspaceImport(spec, ctx.jsWorkspacePackages, allFilesSet);
+          if (wsResolved && wsResolved !== relFile) targets.add(wsResolved);
+        }
       }
     }
   } else if (ext === '.py') {
@@ -817,38 +1032,106 @@ function extractLocalFileImports(content, relFile, allFilesSet, goModulePath = '
         const dots = dotMatch[1].length;
         const prefix = dots === 1 ? './' : '../'.repeat(dots - 1);
         const rest = dotMatch[2].replace(/\./g, '/');
-        if (rest) tryAdd(prefix + rest);
-        else {
+        if (rest) {
+          tryAdd(prefix + rest);
+        } else {
           for (const name of m[2].split(',').map((s) => s.trim().split(/\s+/)[0]).filter(Boolean)) {
             if (name !== '*') tryAdd(prefix + name);
           }
         }
       } else if (rawMod) {
         tryAdd(rawMod.replace(/\./g, '/'));
+        for (const name of m[2].split(',').map((s) => s.trim().split(/\s+/)[0]).filter(Boolean)) {
+          if (name !== '*') tryAdd(`${rawMod.replace(/\./g, '/')}/${name}`);
+        }
       }
     }
-  } else if (ext === '.go' && goModulePath) {
-    const cleaned = stripCStyleComments(content, { isGo: true });
-    const goStrRe = /["`]([^"`\r\n]{1,240})["`]/g;
-    let m;
-    while ((m = goStrRe.exec(cleaned)) !== null) {
-      const imp = m[1];
-      if (imp.startsWith(`${goModulePath}/`)) {
-        const subDir = imp.slice(goModulePath.length + 1);
-        for (const f of allFilesSet) {
-          if (f.endsWith('.go') && path.posix.dirname(f) === subDir && f !== relFile) {
-            targets.add(f);
+    const pyImportRe = /^\s*import\s+([A-Za-z0-9_.,\s]+?)(?:$|;)/gm;
+    while ((m = pyImportRe.exec(cleaned)) !== null) {
+      for (const part of m[1].split(',')) {
+        const modToken = part.trim().split(/\s+/)[0];
+        if (!modToken || !/^[A-Za-z_][A-Za-z0-9_.]*$/.test(modToken)) continue;
+        tryAdd(modToken.replace(/\./g, '/'));
+      }
+    }
+  } else if (ext === '.go') {
+    const goModules = (Array.isArray(ctx.goModules) && ctx.goModules.length > 0)
+      ? ctx.goModules
+      : (ctx.goModulePath ? [{ dir: '', modulePath: ctx.goModulePath }] : []);
+    if (goModules.length > 0) {
+      const cleaned = stripCStyleComments(content, { isGo: true });
+      const goStrRe = /["`]([^"`\r\n]{1,240})["`]/g;
+      let m;
+      while ((m = goStrRe.exec(cleaned)) !== null) {
+        const imp = m[1];
+        for (const gm of goModules) {
+          if (imp === gm.modulePath || imp.startsWith(`${gm.modulePath}/`)) {
+            const subDir = imp === gm.modulePath ? '' : imp.slice(gm.modulePath.length + 1);
+            const targetDir = gm.dir
+              ? (subDir ? path.posix.join(gm.dir, subDir) : gm.dir)
+              : subDir;
+            for (const f of allFilesSet) {
+              if (!f.endsWith('.go') || f === relFile) continue;
+              const fDir = path.posix.dirname(f);
+              const normFDir = fDir === '.' ? '' : fDir;
+              if (normFDir === targetDir) targets.add(f);
+            }
+            break;
           }
         }
       }
     }
   } else if (ext === '.rs') {
     const cleaned = stripCStyleComments(content, { isRust: true });
-    const rustUseRe = /\buse\s+(?:crate|self|super)::([A-Za-z_][A-Za-z0-9_]*)/g;
+    const cargoCrates = Array.isArray(ctx.cargoCrates) ? ctx.cargoCrates : [];
+    const enclosingCrate = cargoCrates.find((c) => !c.dir || relFile.startsWith(`${c.dir}/`)) || null;
+    const crateSrcDir = enclosingCrate
+      ? (enclosingCrate.dir ? `${enclosingCrate.dir}/src` : 'src')
+      : 'src';
+    const crateByIdent = new Map(cargoCrates.map((c) => [c.ident, c]));
+
+    // Local `mod foo;` declarations (sibling file or Rust 2018 submodule dir)
+    const modDeclRe = /\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g;
     let m;
+    while ((m = modDeclRe.exec(cleaned)) !== null) {
+      const modName = m[1];
+      tryAdd(`./${modName}`);
+      const stem = path.posix.basename(relFile, '.rs');
+      if (stem !== 'main' && stem !== 'lib' && stem !== 'mod') {
+        tryAdd(`./${stem}/${modName}`);
+      }
+      tryAdd(`${crateSrcDir}/${modName}`);
+    }
+
+    // Intra-crate `use crate::foo`, `use self::foo`, `use super::foo`
+    const rustUseRe = /\buse\s+(crate|self|super)::([A-Za-z_][A-Za-z0-9_]*)(?:::([A-Za-z_][A-Za-z0-9_]*))?/g;
     while ((m = rustUseRe.exec(cleaned)) !== null) {
-      tryAdd(`./${m[1]}`);
-      tryAdd(`src/${m[1]}`);
+      const rootKw = m[1];
+      const modA = m[2];
+      const modB = m[3] || '';
+      if (rootKw === 'super') {
+        tryAdd(`../${modA}`);
+        if (modB) tryAdd(`../${modA}/${modB}`);
+      } else if (rootKw === 'self') {
+        tryAdd(`./${modA}`);
+        if (modB) tryAdd(`./${modA}/${modB}`);
+      } else {
+        tryAdd(`${crateSrcDir}/${modA}`);
+        if (modB) tryAdd(`${crateSrcDir}/${modA}/${modB}`);
+        tryAdd(`./${modA}`);
+      }
+    }
+
+    // Cross-workspace member crate imports (`use shared_core::...;` or `extern crate shared_core;`)
+    if (crateByIdent.size > 0) {
+      const wsUseRe = /\b(?:use\s+(?:::)?|extern\s+crate\s+)([A-Za-z_][A-Za-z0-9_]*)(?:::([A-Za-z_][A-Za-z0-9_]*))?/g;
+      while ((m = wsUseRe.exec(cleaned)) !== null) {
+        const wsCrate = crateByIdent.get(m[1]);
+        if (!wsCrate) continue;
+        const wsSrc = wsCrate.dir ? `${wsCrate.dir}/src` : 'src';
+        tryAdd(`${wsSrc}/lib`);
+        if (m[2]) tryAdd(`${wsSrc}/${m[2]}`);
+      }
     }
   }
 
@@ -859,13 +1142,19 @@ function extractLocalFileImports(content, relFile, allFilesSet, goModulePath = '
 // Internal Module Inference & Reachability Ranking
 // ---------------------------------------------------------------------------
 
-function collectInternalModuleSets(allFiles, cargoPackageName = '') {
+function collectInternalModuleSets(allFiles, cargoPackageName = '', cargoCrates = []) {
   const internalPyModules = new Set();
   const internalRustModules = new Set();
 
   if (cargoPackageName) {
     internalRustModules.add(cargoPackageName);
     internalRustModules.add(cargoPackageName.replace(/-/g, '_'));
+  }
+  for (const crate of (Array.isArray(cargoCrates) ? cargoCrates : [])) {
+    if (crate && crate.name) {
+      internalRustModules.add(crate.name);
+      internalRustModules.add(crate.ident || crate.name.replace(/-/g, '_'));
+    }
   }
 
   for (const relFile of allFiles) {
@@ -887,8 +1176,9 @@ function collectInternalModuleSets(allFiles, cargoPackageName = '') {
       if (stem && stem !== 'main' && stem !== 'lib' && stem !== 'mod') {
         internalRustModules.add(stem);
       }
-      if (parts.length >= 2 && parts[0] === 'src' && parts.length >= 3) {
-        internalRustModules.add(parts[1]);
+      const srcIdx = parts.indexOf('src');
+      if (srcIdx >= 0 && parts.length >= srcIdx + 3) {
+        internalRustModules.add(parts[srcIdx + 1]);
       }
     }
   }
@@ -1073,7 +1363,8 @@ function buildPackageReachabilityIndex(repoRoot = process.cwd(), attackSurface =
 
   const { internalPyModules, internalRustModules } = collectInternalModuleSets(
     walkedFiles,
-    manifestInfo.cargoPackageName
+    manifestInfo.cargoPackageName,
+    manifestInfo.cargoCrates
   );
 
   // Build declared package canonicalization map (lowercase + underscore/hyphen folding + Python aliases)
@@ -1130,9 +1421,12 @@ function buildPackageReachabilityIndex(repoRoot = process.cwd(), attackSurface =
 
     const ext = path.posix.extname(relFile).toLowerCase();
     const rawImported = extractExternalPackagesFromSource(content, relFile, {
+      internalJsPackages: manifestInfo.jsWorkspacePackages,
       internalPyModules,
       internalRustModules,
+      allFilesSet,
       goModulePath: manifestInfo.goModulePath,
+      goModules: manifestInfo.goModules,
       goModRequires: manifestInfo.goModRequires,
       cargoDeps: manifestInfo.cargoDeps,
     });
@@ -1144,7 +1438,12 @@ function buildPackageReachabilityIndex(repoRoot = process.cwd(), attackSurface =
       filesByPackage.get(pkg).add(relFile);
     }
 
-    const localImports = extractLocalFileImports(content, relFile, allFilesSet, manifestInfo.goModulePath);
+    const localImports = extractLocalFileImports(content, relFile, allFilesSet, {
+      goModulePath: manifestInfo.goModulePath,
+      goModules: manifestInfo.goModules,
+      cargoCrates: manifestInfo.cargoCrates,
+      jsWorkspacePackages: manifestInfo.jsWorkspacePackages,
+    });
     if (localImports.length > 0) {
       localImportsByFile.set(relFile, localImports);
     }
@@ -1173,13 +1472,15 @@ function buildPackageReachabilityIndex(repoRoot = process.cwd(), attackSurface =
     const folded = normalizeReachabilityKey(canonicalName);
     if (!Object.prototype.hasOwnProperty.call(aliases, lower)) aliases[lower] = canonicalName;
     if (!Object.prototype.hasOwnProperty.call(aliases, folded)) aliases[folded] = canonicalName;
-    if (Object.prototype.hasOwnProperty.call(PYTHON_IMPORT_TO_PYPI, lower)) {
-      const dist = PYTHON_IMPORT_TO_PYPI[lower];
-      if (!Object.prototype.hasOwnProperty.call(aliases, dist)) aliases[dist] = canonicalName;
+    const pyDist = PYTHON_IMPORT_TO_PYPI[lower] || PYTHON_IMPORT_TO_PYPI[folded] || '';
+    if (pyDist) {
+      if (!Object.prototype.hasOwnProperty.call(aliases, pyDist)) aliases[pyDist] = canonicalName;
+      const pyDistFolded = normalizeReachabilityKey(pyDist);
+      if (!Object.prototype.hasOwnProperty.call(aliases, pyDistFolded)) aliases[pyDistFolded] = canonicalName;
     }
-    if (Object.prototype.hasOwnProperty.call(PYPI_TO_PYTHON_IMPORT, lower)) {
-      const imp = PYPI_TO_PYTHON_IMPORT[lower];
-      if (!Object.prototype.hasOwnProperty.call(aliases, imp)) aliases[imp] = canonicalName;
+    const pyImp = PYPI_TO_PYTHON_IMPORT[lower] || PYPI_TO_PYTHON_IMPORT[folded] || '';
+    if (pyImp) {
+      if (!Object.prototype.hasOwnProperty.call(aliases, pyImp)) aliases[pyImp] = canonicalName;
     }
   };
 
@@ -1284,9 +1585,17 @@ function resolvePackageReachability(index, rawPackageName) {
   }
 
   // Check Python import <-> PyPI aliases even if index was constructed without aliases map
-  const altPy = PYTHON_IMPORT_TO_PYPI[lower] || PYPI_TO_PYTHON_IMPORT[lower] || '';
-  if (altPy && Object.prototype.hasOwnProperty.call(pkgMap, altPy)) {
-    return pkgMap[altPy];
+  const altPy = PYTHON_IMPORT_TO_PYPI[lower] || PYTHON_IMPORT_TO_PYPI[folded]
+    || PYPI_TO_PYTHON_IMPORT[lower] || PYPI_TO_PYTHON_IMPORT[folded] || '';
+  if (altPy) {
+    if (Object.prototype.hasOwnProperty.call(pkgMap, altPy)) {
+      return pkgMap[altPy];
+    }
+    const altFolded = normalizeReachabilityKey(altPy);
+    if (aliasMap && Object.prototype.hasOwnProperty.call(aliasMap, altFolded)) {
+      const target = aliasMap[altFolded];
+      if (Object.prototype.hasOwnProperty.call(pkgMap, target)) return pkgMap[target];
+    }
   }
 
   // Fallback scan for case/hyphen/underscore or Go module prefix match
@@ -1315,8 +1624,11 @@ module.exports = {
   MAX_FILES_SCANNED,
   MAX_SOURCE_FILE_BYTES,
   MAX_MANIFEST_BYTES,
+  MAX_MANIFESTS_PARSED,
   REACHABILITY_FACTORS,
   VEX_STATUS,
+  PYTHON_IMPORT_TO_PYPI,
+  PYPI_TO_PYTHON_IMPORT,
   stripCStyleComments,
   stripPythonCommentsAndDocstrings,
   extractExternalPackagesFromSource,

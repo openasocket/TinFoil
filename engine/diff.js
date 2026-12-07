@@ -257,7 +257,16 @@ function resolveFindingEntry(raw, idx) {
   const rawFp = String(raw.fingerprint || canonical.fingerprint || '').trim().toLowerCase();
   const fingerprint = SHA256_RE.test(rawFp)
     ? rawFp
-    : computeFindingFingerprint({ file, route, cwe, sink, param, title });
+    : computeFindingFingerprint({
+      file,
+      route,
+      cwe,
+      sink,
+      param,
+      title,
+      packageName: raw.packageName || canonical.packageName || '',
+      advisories,
+    });
 
   const fallbackId = `TF-${fingerprint.slice(0, 8).toUpperCase()}`;
   const rawId = sanitizeCensoredText(raw.id || canonical.id || fallbackId, 40);
@@ -282,6 +291,12 @@ function resolveFindingEntry(raw, idx) {
     ? Math.max(0, Math.min(1, Math.round(ep.epss * 100000) / 100000))
     : null;
   const kev = Boolean((ep && ep.kev) || raw.kev);
+  const reachFactor = (ep && typeof ep.reachabilityFactor === 'number' && Number.isFinite(ep.reachabilityFactor))
+    ? ep.reachabilityFactor
+    : (raw.reachability && typeof raw.reachability.reachabilityFactor === 'number' && Number.isFinite(raw.reachability.reachabilityFactor)
+      ? raw.reachability.reachabilityFactor
+      : (raw.reachability && raw.reachability.unreachableStatic ? 0.25 : 0.75));
+  const p0Kev = Boolean(kev && reachFactor >= 0.75);
   const isBridge = Boolean(loc.isBridge || raw.bridge || raw.isBridge);
 
   return {
@@ -292,6 +307,7 @@ function resolveFindingEntry(raw, idx) {
     priority,
     epss,
     kev,
+    p0Kev,
     isBridge,
     id,
     idx,
@@ -339,6 +355,7 @@ function mergeDuplicateEntries(a, b) {
   const bestSev = b.sevRank > a.sevRank ? b : a;
   const bestVer = b.verRank > a.verRank ? b : a;
   const kev = Boolean(a.kev || b.kev);
+  const p0Kev = Boolean(a.p0Kev || b.p0Kev);
   const isBridge = Boolean(a.isBridge || b.isBridge);
   const priority = Math.max(a.priority, b.priority);
   const epss = (a.epss !== null && b.epss !== null) ? Math.max(a.epss, b.epss) : (a.epss ?? b.epss);
@@ -368,6 +385,7 @@ function mergeDuplicateEntries(a, b) {
     priority,
     epss,
     kev,
+    p0Kev,
     isBridge,
     summary: mergedSummary,
     kevCompact: {
@@ -405,6 +423,8 @@ function indexActiveByFingerprint(rawFindings) {
 }
 
 function compareDiffEntries(a, b) {
+  const p0Diff = (b.p0Kev ? 1 : 0) - (a.p0Kev ? 1 : 0);
+  if (p0Diff !== 0) return p0Diff;
   if (b.priority !== a.priority) return b.priority - a.priority;
   const kevDiff = (b.kev ? 1 : 0) - (a.kev ? 1 : 0);
   if (kevDiff !== 0) return kevDiff;

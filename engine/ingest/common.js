@@ -250,10 +250,23 @@ function normalizeRoutePath(rawUrlOrPath) {
   return clean.startsWith('/') ? clean : '';
 }
 
-function computeFindingFingerprint({ file, route, cwe, sink, param, title }) {
+function computeFindingFingerprint({ file, route, cwe, sink, param, title, packageName = '', advisories = [] }) {
   const target = file || route || sanitizeText(title, 80).toLowerCase();
   const cweFamily = (Array.isArray(cwe) && cwe[0]) ? cwe[0] : 'CWE-0';
   const sinkOrParam = sanitizeText(sink || param || 'general', 64).toLowerCase();
+  const pkgKey = normalizePackageName(packageName).toLowerCase();
+  const isSupply = sinkOrParam === 'supply' || Boolean(pkgKey);
+  if (isSupply) {
+    const advList = normalizeAdvisoryIds(advisories);
+    const primaryAdv = advList.find((id) => /^CVE-/i.test(id)) || advList[0] || '';
+    const supplyKey = (pkgKey || primaryAdv)
+      ? `${pkgKey}|${primaryAdv}`
+      : sanitizeText(title, 80).toLowerCase();
+    return crypto
+      .createHash('sha256')
+      .update(`${target}|${cweFamily}|${sinkOrParam}|${supplyKey}`, 'utf8')
+      .digest('hex');
+  }
   return crypto
     .createHash('sha256')
     .update(`${target}|${cweFamily}|${sinkOrParam}`, 'utf8')
@@ -361,7 +374,7 @@ function buildCanonicalFinding(raw = {}) {
 
   const fingerprint = raw.fingerprint && /^[0-9a-f]{64}$/.test(raw.fingerprint)
     ? raw.fingerprint
-    : computeFindingFingerprint({ file, route, cwe, sink, param, title });
+    : computeFindingFingerprint({ file, route, cwe, sink, param, title, packageName, advisories });
 
   const finding = {
     id: sanitizeText(raw.id || '', 40) || `TF-${fingerprint.slice(0, 8).toUpperCase()}`,

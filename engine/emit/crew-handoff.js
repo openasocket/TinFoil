@@ -287,6 +287,8 @@ function buildSurfaceLookups(attackSurface) {
 }
 
 function compareRankedEntries(a, b) {
+  const p0Diff = (b.p0Kev ? 1 : 0) - (a.p0Kev ? 1 : 0);
+  if (p0Diff !== 0) return p0Diff;
   if (b.priority !== a.priority) return b.priority - a.priority;
   const kevDiff = (b.kev ? 1 : 0) - (a.kev ? 1 : 0);
   if (kevDiff !== 0) return kevDiff;
@@ -366,11 +368,19 @@ function buildTargetPair(finding, idx, surfaceLookups) {
   );
   const hostileTestHint = sanitizeCensoredText(rem.hostileTestHint || '', 100);
 
+  const reachFactor = (ep && typeof ep.reachabilityFactor === 'number' && Number.isFinite(ep.reachabilityFactor))
+    ? ep.reachabilityFactor
+    : (reach && typeof reach.reachabilityFactor === 'number' && Number.isFinite(reach.reachabilityFactor)
+      ? reach.reachabilityFactor
+      : (reach && reach.unreachableStatic ? 0.25 : 0.75));
+  const p0Kev = Boolean(kev && reachFactor >= 0.75);
+
   return {
     id,
     priority,
     epss,
     kev,
+    p0Kev,
     sevRank,
     verRank,
     fingerprint,

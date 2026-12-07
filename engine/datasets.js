@@ -698,39 +698,101 @@ function indexOsvRecord(rec, osvById, osvByPackage) {
   }
 }
 
+function parseSqliteListColumn(val) {
+  if (Array.isArray(val)) return val.map((x) => String(x || '').trim()).filter(Boolean);
+  if (typeof val !== 'string') return [];
+  const trimmed = val.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed.map((x) => String(x || '').trim()).filter(Boolean);
+      }
+    } catch { /* fall back to comma split */ }
+  }
+  return trimmed.split(',').map((s) => s.trim()).filter(Boolean);
+}
+
+function isValidSqliteHeader(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 100) return false;
+  if (!buf.subarray(0, SQLITE_HEADER_PREFIX.length).equals(SQLITE_HEADER_PREFIX)) return false;
+  const pageSize = buf.readUInt16BE(16);
+  const validPageSize = pageSize === 1 || (pageSize >= 512 && pageSize <= 32768 && (pageSize & (pageSize - 1)) === 0);
+  if (!validPageSize) return false;
+  // Format write/read version bytes (offsets 18 and 19) must be 1 (legacy) or 2 (WAL)
+  const writeVer = buf[18];
+  const readVer = buf[19];
+  if ((writeVer !== 1 && writeVer !== 2) || (readVer !== 1 && readVer !== 2)) return false;
+  return true;
+}
+
 function parseOsvFile(fileObj, osvById, osvByPackage) {
   const lower = fileObj.relPath.toLowerCase();
   if (lower.endsWith('.sqlite') || lower.endsWith('.sqlite3') || lower.endsWith('.db')) {
-    if (fileObj.buffer.length < SQLITE_HEADER_PREFIX.length || !fileObj.buffer.subarray(0, 16).equals(SQLITE_HEADER_PREFIX)) {
+    if (!isValidSqliteHeader(fileObj.buffer)) {
       throw makeError('DATASET_PARSE_ERROR', `Invalid SQLite header in ${fileObj.relPath}`);
     }
-    // Optional zero-dep read-only query if runtime provides built-in `node:sqlite` (Node >= 22.5)
+    // Optional zero-dep read-only query if runtime provides built-in `node:sqlite` (Node >= 22.5).
+    // Only ignore unavailability of the built-in module; any database corruption fails closed.
+    let nodeSqlite = null;
     try {
-      const nodeSqlite = require('node:sqlite');
-      if (nodeSqlite && typeof nodeSqlite.DatabaseSync === 'function') {
-        const db = new nodeSqlite.DatabaseSync(fileObj.absPath, { readOnly: true });
-        try {
-          const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='advisories'").get();
-          if (tbl) {
-            const rows = db.prepare('SELECT id, aliases, summary, severity, package, ecosystem, cwes FROM advisories LIMIT 50000').all();
+      nodeSqlite = require('node:sqlite');
+    } catch {
+      nodeSqlite = null;
+    }
+    if (nodeSqlite && typeof nodeSqlite.DatabaseSync === 'function') {
+      let db;
+      try {
+        db = new nodeSqlite.DatabaseSync(fileObj.absPath, { readOnly: true });
+        const checkRow = db.prepare('PRAGMA quick_check(1)').get();
+        const checkVal = checkRow && (checkRow.quick_check || Object.values(checkRow)[0]);
+        if (String(checkVal || '').toLowerCase() !== 'ok') {
+          throw new Error(`SQLite quick_check failed: ${String(checkVal || 'unknown')}`);
+        }
+        const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='advisories'").get();
+        if (tbl) {
+          const colInfo = db.prepare('PRAGMA table_info(advisories)').all();
+          const colSet = new Set(colInfo.map((c) => String(c && c.name || '').toLowerCase()));
+          const selectCols = ['id', 'aliases', 'summary', 'severity', 'package', 'ecosystem', 'cwes']
+            .filter((c) => colSet.has(c));
+          if (colSet.has('cvss_score')) selectCols.push('cvss_score');
+          if (colSet.has('fixed_in')) selectCols.push('fixed_in');
+          if (selectCols.includes('id')) {
+            const rows = db.prepare(`SELECT ${selectCols.join(', ')} FROM advisories LIMIT 50000`).all();
             for (const row of rows) {
-              indexOsvRecord({
+              const fixedList = parseSqliteListColumn(row.fixed_in);
+              const cvssNum = typeof row.cvss_score === 'number' && Number.isFinite(row.cvss_score)
+                ? row.cvss_score
+                : undefined;
+              const rec = {
                 id: row.id,
-                aliases: typeof row.aliases === 'string' ? row.aliases.split(',').filter(Boolean) : [],
+                aliases: parseSqliteListColumn(row.aliases),
                 summary: row.summary || '',
                 severity: row.severity || '',
                 package: row.package || '',
                 ecosystem: row.ecosystem || '',
-                cwes: typeof row.cwes === 'string' ? row.cwes.split(',').filter(Boolean) : [],
-              }, osvById, osvByPackage);
+                cwes: parseSqliteListColumn(row.cwes),
+                ...(cvssNum !== undefined ? { cvssScore: cvssNum } : {}),
+                ...(fixedList.length > 0 && row.package ? {
+                  affected: [{
+                    package: { name: row.package, ecosystem: row.ecosystem || '' },
+                    ranges: [{ events: fixedList.map((fixed) => ({ fixed })) }],
+                  }],
+                } : {}),
+              };
+              indexOsvRecord(rec, osvById, osvByPackage);
             }
           }
-        } finally {
-          db.close();
+        }
+      } catch (err) {
+        if (err && err.code === 'DATASET_PARSE_ERROR') throw err;
+        throw makeError('DATASET_PARSE_ERROR', `Corrupt or invalid SQLite database in ${fileObj.relPath}: ${cleanStr(err && err.message, 120)}`);
+      } finally {
+        if (db) {
+          try { db.close(); } catch { /* ignore close error */ }
         }
       }
-    } catch {
-      // Built-in node:sqlite unavailable on Node 18/20; SHA-256 & header verified cleanly.
     }
     return { sqliteVerified: true };
   }

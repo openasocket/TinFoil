@@ -115,10 +115,28 @@ function emitSarifDocument({
         verification: f.verification || 'static-only',
         cwe: f.cwe || [],
         owasp: f.owasp || [],
+        ...(Array.isArray(f.advisories) && f.advisories.length > 0 ? { advisories: f.advisories } : {}),
+        ...(f.packageName ? { packageName: f.packageName } : {}),
         cvss: (f.cvss && f.cvss.score) ?? 0,
         bridge: Boolean(f.location && f.location.isBridge),
         sink: (f.location && f.location.sink) || 'app',
         tools: f.tools || [],
+        ...(f.exploitPriority && typeof f.exploitPriority === 'object' ? {
+          exploitPriority: {
+            score: f.exploitPriority.score,
+            epss: f.exploitPriority.epss ?? null,
+            kev: Boolean(f.exploitPriority.kev),
+            ...(f.exploitPriority.kevDueDate ? { kevDueDate: f.exploitPriority.kevDueDate } : {}),
+            ...(typeof f.exploitPriority.reachabilityFactor === 'number'
+              ? { reachabilityFactor: f.exploitPriority.reachabilityFactor }
+              : {}),
+            ...(f.exploitPriority.vexStatus ? { vexStatus: f.exploitPriority.vexStatus } : {}),
+            ...(f.exploitPriority.basis ? { basis: f.exploitPriority.basis } : {}),
+            ...(Array.isArray(f.exploitPriority.capec) && f.exploitPriority.capec.length > 0
+              ? { capec: f.exploitPriority.capec }
+              : {}),
+          },
+        } : {}),
       },
     });
   }

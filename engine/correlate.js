@@ -623,6 +623,8 @@ function correlateFindings(rawFindings = [], context = {}) {
       sink: f.location.sink,
       param: f.location.param,
       title: f.title,
+      packageName: f.packageName,
+      advisories: f.advisories,
     });
 
     // Enforce waiver expiry fail-closed (expired or missing-expiry waivers cannot suppress open findings)
