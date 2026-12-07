@@ -1,6 +1,6 @@
 {
   "name": "tinfoil",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Formal AppSec, scoped DAST attestation, universal SAST/DAST correlation, and auditable SARIF/STRIDE/HTML/PDF security reports.",
   "contextFileName": "AGENTS.md"
 }
