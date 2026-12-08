@@ -22,7 +22,7 @@ function fallbackFingerprint(ruleId, f) {
 
 function emitSarifDocument({
   findings = [],
-  toolVersion = '0.2.2',
+  toolVersion = '0.2.3',
   gitStamp = {},
   dastAttestation = null,
   customConfigs = null,

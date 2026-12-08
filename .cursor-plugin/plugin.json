@@ -1,7 +1,7 @@
 {
   "name": "tinfoil",
   "displayName": "TinFoil",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Formal AppSec, scoped DAST attestation, universal SAST/DAST correlation, and auditable SARIF/STRIDE/HTML/PDF security reports.",
   "author": {
     "name": "tinfoil contributors"
