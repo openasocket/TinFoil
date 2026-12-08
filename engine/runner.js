@@ -18,8 +18,14 @@ const {
   getHomeDir,
   readRegularFileBounded,
   resolveContainedPath,
+  resolveCrewConfigDir,
   writeAtomicNoFollow,
 } = require('../lib/fs-safe');
+const {
+  CREW_GRAPH_GIT_URL,
+  CREW_GRAPH_REPO_URL,
+  findCrewGraphBinary,
+} = require('../lib/graph-owner');
 
 const DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024;
 const MAX_RAW_CAPTURE_BYTES = 32 * 1024 * 1024;
@@ -65,14 +71,22 @@ function findBinary(binName, env = process.env, options = {}) {
   const rawDirs = String((env && env.PATH) || '').split(pathSep).filter(Boolean);
   const extraDirs = (isWin || !includeDefaultDirs)
     ? (isWin && includeDefaultDirs
-      ? [path.join(home, 'scoop', 'shims'), path.join(home, 'go', 'bin'), path.join(home, '.local', 'bin')]
+      ? [
+        path.join(home, 'scoop', 'shims'),
+        path.join(home, 'go', 'bin'),
+        path.join(home, '.local', 'bin'),
+        path.join(home, '.cargo', 'bin'),
+        path.join(resolveCrewConfigDir(env), 'bin'),
+      ]
       : [])
     : [
       '/opt/homebrew/bin',
       '/usr/local/bin',
       '/home/linuxbrew/.linuxbrew/bin',
       path.join(home, '.local', 'bin'),
+      path.join(home, '.cargo', 'bin'),
       path.join(home, 'go', 'bin'),
+      path.join(resolveCrewConfigDir(env), 'bin'),
       '/Applications/ZAP.app/Contents/Java',
     ];
   const dirs = [...new Set([...rawDirs, ...extraDirs])];
@@ -112,6 +126,41 @@ function detectInstalledScanners(env = process.env, options = {}) {
     }
   }
   return { available, missing };
+}
+
+function detectCodeGraphTools(env = process.env, options = {}) {
+  const primary = findCrewGraphBinary(env, { ...options, allowLegacy: false });
+  const legacyPropeller = primary.found ? null : findCrewGraphBinary(env, { ...options, allowLegacy: true });
+  const legacyRusty = findBinary('rustygraphify', env, options);
+  return {
+    primary: 'crew-graph',
+    available: Boolean(primary.found || (legacyPropeller && legacyPropeller.found) || legacyRusty),
+    crewGraph: {
+      id: 'crew-graph',
+      installed: primary.found,
+      binary: primary.path,
+      category: 'graph',
+      repoUrl: CREW_GRAPH_REPO_URL,
+      installCommand: 'node scripts/install-tools.js --tools crew-graph',
+      cargoInstallCommand: `cargo install --git ${CREW_GRAPH_GIT_URL} --locked crew-graph`,
+    },
+    ...(legacyPropeller && legacyPropeller.found && legacyPropeller.binary !== 'crew-graph' ? {
+      legacyPropellerGraph: {
+        id: 'propeller-graph',
+        installed: true,
+        binary: legacyPropeller.path,
+        readOnlyLegacy: true,
+      },
+    } : {}),
+    ...(legacyRusty ? {
+      legacyRustygraphify: {
+        id: 'rustygraphify',
+        installed: true,
+        binary: legacyRusty,
+        readOnlyLegacy: true,
+      },
+    } : {}),
+  };
 }
 
 function formatNotChecked(missing = []) {
@@ -846,6 +895,7 @@ module.exports = {
   isOfflineMode,
   findBinary,
   detectInstalledScanners,
+  detectCodeGraphTools,
   detectScannerDbCache,
   formatNotChecked,
   buildDastArgs,

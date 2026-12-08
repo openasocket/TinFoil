@@ -18,10 +18,10 @@ tinfoil graph --repo . --out security-audit
 ```
 
 `engine/attack-graph.js` automatically fuses every available workspace data source and fills all gaps when some or none are installed:
-1. **`rustygraphify-out/graph.json`** (when present): Ingests 20-language tree-sitter symbols and cross-file `calls`/`imports`/`contains`/`inherits`/`references`/`uses` edges, stripping absolute paths via `normalizeRepoRelPath()` (`RT-GATE-01`).
+1. **`.crew/graph.json`** (`crew-graph`, `crew.code-graph.v1` — pure-Rust 25-language AGPL-3.0-only code graph from `openasocket/crew-graph`, with read-only legacy fallbacks `.propellerhead-graph/graph.json` → `rustygraphify-out/graph.json`): Ingests file/symbol nodes and cross-file dependency/call edges (`from`/`to` and legacy `source`/`target`), stripping absolute paths via `normalizeRepoRelPath()` (`RT-GATE-01`). In solo mode, refresh with `crew-graph build --json --owner tinfoil --respect-owner`; when `$CREW_CONFIG_DIR/graph-owner.json` has `owner: "crew-flashmob"`, read `.crew/graph.json` read-only and delegate refreshes to `crew-flashmob graph refresh`.
 2. **`.neckbeard.json`** (when present): Feeds `boundaries.external`, `boundaries.internal`, and `[ext]->[int]` bridges into `attack-graph.js` (while `architecture.flows` is used only as a fallback DFD in `threat-model.md`).
 3. **`.ai-audit/annotations.jsonl` & `.edgelord.json`** (when present): Boosts risk scores for VIBES PRISM `risk_score >= 0.60` files and open red-team breaches.
-4. **Zero-Dep Multi-Language Fallback:** When `rustygraphify-out/graph.json` or `.neckbeard.json` is missing (or incomplete), scans JS/TS, Python, Go, Rust, Java/Kotlin, Ruby, PHP, and C# files safely (`O_NOFOLLOW`, bounded) to extract routes/IPC/CLI entries, imports, function calls, auth/validation guards, and dangerous sinks (`sql`, `proc`, `fs`, `http-out`, `serde`, `dom`, `crypto`, `ai`, `env`).
+4. **Zero-Dep Multi-Language Fallback:** When `.crew/graph.json` (or legacy graphs) or `.neckbeard.json` is missing (or incomplete), scans JS/TS, Python, Go, Rust, Java/Kotlin, Ruby, PHP, and C# files safely (`O_NOFOLLOW`, bounded) to extract routes/IPC/CLI entries, imports, function calls, auth/validation guards, and dangerous sinks (`sql`, `proc`, `fs`, `http-out`, `serde`, `dom`, `crypto`, `ai`, `env`).
 
 ## Emitted Deliverables & Next Steps
 

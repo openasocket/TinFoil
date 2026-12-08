@@ -2,7 +2,8 @@
 // Multi-Source Code-Flow & Attack-Surface Execution Graph Engine (engine/attack-graph.js).
 //
 // Opportunistically fuses EVERY available data source in the workspace:
-//   1. rustygraphify-out/graph.json  (20-language tree-sitter AST/call graph, read-only)
+//   1. .crew/graph.json              (crew-graph 25-language code graph, read-only;
+//      with read-only legacy fallbacks .propellerhead-graph/graph.json -> rustygraphify-out/graph.json)
 //   2. .neckbeard.json               (external/internal boundaries, bridges, architecture flows)
 //   3. .ai-audit/annotations.jsonl   (VIBES PRISM risk_score >= 0.60 file hotspots)
 //   4. .edgelord.json                (open red-team breaches)
@@ -11,7 +12,7 @@
 //
 // Security invariants:
 //   - Strictly read-only on source code; symlink-rejected bounded reads inside canonical repo root.
-//   - RT-GATE-01 path hygiene: strips absolute source_file prefixes from RustyGraphify graphs via
+//   - RT-GATE-01 path hygiene: strips absolute file/source_file prefixes from code-graph files via
 //     normalizeRepoRelPath() so zero local paths ever leak into security-audit/ or .tinfoil.json.
 //   - Hard caps on files scanned, file size, BFS depth, and emitted paths (zero OOM / cycle hang).
 
@@ -76,8 +77,20 @@ const SKIP_DIRS = new Set([
   '.git', 'node_modules', 'target', 'dist', 'build', 'out', 'coverage', '.next', '.nuxt',
   '.venv', 'venv', '__pycache__', 'vendor', 'sources', 'eval-fixtures', '.local',
   '.security-audit', 'security-audit',
-  'rustygraphify-out', '.maestro', '.sloptimize', '.ai-audit', '.cache',
+  '.crew', '.propellerhead-graph', 'rustygraphify-out', '.maestro', '.sloptimize', '.ai-audit', '.cache',
 ]);
+
+const CREW_GRAPH_REL_PATH = '.crew/graph.json';
+const PROPELLER_GRAPH_REL_PATH = '.propellerhead-graph/graph.json';
+const LEGACY_RUSTYGRAPHIFY_REL_PATH = 'rustygraphify-out/graph.json';
+const CODE_GRAPH_CANDIDATES = Object.freeze([
+  CREW_GRAPH_REL_PATH,
+  PROPELLER_GRAPH_REL_PATH,
+  LEGACY_RUSTYGRAPHIFY_REL_PATH,
+]);
+const ALLOWED_GRAPH_RELATIONS = Object.freeze(new Set([
+  'calls', 'imports', 'contains', 'inherits', 'references', 'uses', 'depends', 'reexports',
+]));
 
 const CODE_EXTS = new Set([
   '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts',
@@ -490,36 +503,37 @@ function analyzeFileSecuritySignals(content, relFile) {
 }
 
 // ---------------------------------------------------------------------------
-// Data Source 1: RustyGraphify Optional Ingestion (read-only, RT-GATE-01 safe)
+// Data Source 1: Code-Graph Optional Ingestion (read-only, RT-GATE-01 safe)
+// Priority: .crew/graph.json -> .propellerhead-graph/graph.json -> rustygraphify-out/graph.json
 // ---------------------------------------------------------------------------
 
-function loadRustyGraphifyWithReason(canonRoot) {
+function loadCodeGraphFileWithReason(canonRoot, relPath) {
   let info;
   try {
-    info = resolveContainedPath(canonRoot, 'rustygraphify-out/graph.json', 'rustygraphify-out/graph.json');
+    info = resolveContainedPath(canonRoot, relPath, relPath);
   } catch (err) {
     const msg = String(err && err.message || '');
-    if (/symlink/i.test(msg)) return { graph: null, reason: 'symlink rejected' };
-    return { graph: null, reason: 'path rejected' };
+    if (/symlink/i.test(msg)) return { graph: null, relPath, reason: 'symlink rejected' };
+    return { graph: null, relPath, reason: 'path rejected' };
   }
 
   let st;
   try {
-    st = assertNotSymlinkIfExists(info.absPath, 'rustygraphify-out/graph.json');
+    st = assertNotSymlinkIfExists(info.absPath, relPath);
   } catch {
-    return { graph: null, reason: 'symlink rejected' };
+    return { graph: null, relPath, reason: 'symlink rejected' };
   }
-  if (!st) return { graph: null, reason: 'absent' };
-  if (!st.isFile()) return { graph: null, reason: 'non-regular file rejected' };
+  if (!st) return { graph: null, relPath, reason: 'absent' };
+  if (!st.isFile()) return { graph: null, relPath, reason: 'non-regular file rejected' };
 
   let raw;
   try {
-    raw = readRegularFileBounded(info.absPath, MAX_GRAPH_JSON_BYTES, 'rustygraphify-out/graph.json', canonRoot);
+    raw = readRegularFileBounded(info.absPath, MAX_GRAPH_JSON_BYTES, relPath, canonRoot);
   } catch (err) {
     const msg = String(err && err.message || '');
-    if (/exceeds max size/i.test(msg)) return { graph: null, reason: 'exceeds 24 MiB limit' };
-    if (/symlink/i.test(msg)) return { graph: null, reason: 'symlink rejected' };
-    return { graph: null, reason: 'unreadable' };
+    if (/exceeds max size/i.test(msg)) return { graph: null, relPath, reason: 'exceeds 24 MiB limit' };
+    if (/symlink/i.test(msg)) return { graph: null, relPath, reason: 'symlink rejected' };
+    return { graph: null, relPath, reason: 'unreadable' };
   }
 
   let doc;
@@ -527,55 +541,178 @@ function loadRustyGraphifyWithReason(canonRoot) {
     doc = JSON.parse(raw);
     assertJsonDepth(doc, 32);
   } catch {
-    return { graph: null, reason: 'corrupt or overly deep JSON' };
+    return { graph: null, relPath, reason: 'corrupt or overly deep JSON' };
   }
   if (!isPlainObject(doc) || !Array.isArray(doc.nodes)) {
-    return { graph: null, reason: 'invalid schema' };
+    return { graph: null, relPath, reason: 'invalid schema' };
   }
+
+  const schema = typeof doc.schema === 'string' ? doc.schema : null;
+  const isCrewGraph = Boolean(
+    (schema && schema.startsWith('crew.')) ||
+    relPath === CREW_GRAPH_REL_PATH
+  );
+  const isPropellerGraph = Boolean(
+    !isCrewGraph &&
+    ((schema && schema.startsWith('propellerhead.')) ||
+      relPath === PROPELLER_GRAPH_REL_PATH)
+  );
+  const sourceKind = isCrewGraph
+    ? 'crew-graph'
+    : (isPropellerGraph ? 'propeller-graph' : 'rustygraphify');
+  const owner = typeof doc.owner === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(doc.owner.trim())
+    ? doc.owner.trim()
+    : null;
 
   const rawEdges = Array.isArray(doc.edges) ? doc.edges : (Array.isArray(doc.links) ? doc.links : []);
   const nodeByRawId = new Map();
+  const nodeByCleanId = new Map();
   const nodes = [];
 
   for (const n of doc.nodes.slice(0, MAX_NODES)) {
-    if (!isPlainObject(n) || typeof n.id !== 'string') continue;
-    const relFile = toRepoRelPath(n.source_file || '', canonRoot) ||
-      toRepoRelPath(n.id.replace(/^v\d+:/, '').split('::')[0], canonRoot);
+    if (!isPlainObject(n)) continue;
+    const rawId = typeof n.id === 'string' && n.id.trim()
+      ? n.id.trim()
+      : (typeof n.file === 'string' ? n.file.trim() : '');
+    if (!rawId) continue;
+
+    const relFile = toRepoRelPath(n.file || '', canonRoot) ||
+      toRepoRelPath(n.source_file || '', canonRoot) ||
+      toRepoRelPath(rawId.replace(/^v\d+:/, '').split('::')[0], canonRoot);
     if (!relFile || TEST_FILE_RE.test(relFile)) continue;
 
-    const isSymbol = n.id.includes('::');
+    const isSymbol = rawId.includes('::');
     const symbolName = isSymbol
-      ? sanitizeText(n.label || n.id.split('::').pop().split(':').pop(), 80)
+      ? sanitizeText(n.label || rawId.split('::').pop().split(':').pop(), 80)
       : '';
     const cleanId = isSymbol ? `${relFile}::${symbolName}` : relFile;
-    const node = {
-      id: cleanId,
-      file: relFile,
-      symbol: symbolName,
-      kind: isSymbol ? 'function' : 'file',
-      line: Number(n.line) || 0,
-      source: 'rustygraphify',
-    };
-    nodeByRawId.set(n.id, node);
-    nodes.push(node);
+    let node = nodeByCleanId.get(cleanId);
+    if (!node) {
+      node = {
+        id: cleanId,
+        file: relFile,
+        symbol: symbolName,
+        kind: isSymbol ? 'function' : 'file',
+        line: Number(n.line) || 0,
+        source: sourceKind,
+      };
+      nodeByCleanId.set(cleanId, node);
+      nodes.push(node);
+    }
+    nodeByRawId.set(rawId, node);
+    if (!isSymbol) {
+      nodeByRawId.set(relFile, node);
+    }
   }
 
   const edges = [];
+  const edgeSeen = new Set();
+  const pushEdge = (fromId, toId, relation) => {
+    if (!fromId || !toId || fromId === toId) return;
+    const key = `${fromId}\0${toId}\0${relation}`;
+    if (edgeSeen.has(key)) return;
+    edgeSeen.add(key);
+    edges.push({ from: fromId, to: toId, relation, source: sourceKind });
+  };
+
   for (const e of rawEdges) {
     if (!isPlainObject(e)) continue;
-    const src = nodeByRawId.get(e.source);
-    const dst = nodeByRawId.get(e.target);
+    const rawSrc = typeof e.from === 'string' && e.from.trim()
+      ? e.from.trim()
+      : (typeof e.source === 'string' ? e.source.trim() : '');
+    const rawDst = typeof e.to === 'string' && e.to.trim()
+      ? e.to.trim()
+      : (typeof e.target === 'string' ? e.target.trim() : '');
+    if (!rawSrc || !rawDst) continue;
+
+    const src = nodeByRawId.get(rawSrc) || nodeByRawId.get(toRepoRelPath(rawSrc, canonRoot));
+    const dst = nodeByRawId.get(rawDst) || nodeByRawId.get(toRepoRelPath(rawDst, canonRoot));
     if (!src || !dst || src.id === dst.id) continue;
-    const rel = String(e.relation || 'calls').toLowerCase();
-    if (!['calls', 'imports', 'contains', 'inherits', 'references', 'uses'].includes(rel)) continue;
-    edges.push({ from: src.id, to: dst.id, relation: rel, source: 'rustygraphify' });
+    const rel = String(e.relation || (isCrewGraph || isPropellerGraph ? 'imports' : 'calls')).toLowerCase();
+    if (!ALLOWED_GRAPH_RELATIONS.has(rel)) continue;
+    pushEdge(src.id, dst.id, rel);
   }
 
-  return { graph: { nodes, edges, nodeCount: nodes.length, edgeCount: edges.length }, reason: null };
+  // Optional `symbols` index from crew.code-graph.v1 / propellerhead.code-graph.v1
+  if (isPlainObject(doc.symbols) && nodes.length < MAX_NODES) {
+    for (const [rawSymName, entry] of Object.entries(doc.symbols)) {
+      if (nodes.length >= MAX_NODES) break;
+      if (!isPlainObject(entry)) continue;
+      const symName = sanitizeText(rawSymName, 80);
+      if (!symName) continue;
+      const defs = Array.isArray(entry.definitions) ? entry.definitions : [];
+      const refs = Array.isArray(entry.referencedIn)
+        ? entry.referencedIn
+        : (Array.isArray(entry.referenced_in) ? entry.referenced_in : []);
+      const symNodeIds = [];
+      for (const def of defs) {
+        if (nodes.length >= MAX_NODES) break;
+        if (!isPlainObject(def)) continue;
+        const relFile = toRepoRelPath(def.file || '', canonRoot);
+        if (!relFile || TEST_FILE_RE.test(relFile)) continue;
+        const cleanId = `${relFile}::${symName}`;
+        if (!nodeByCleanId.has(cleanId)) {
+          const symNode = {
+            id: cleanId,
+            file: relFile,
+            symbol: symName,
+            kind: 'function',
+            line: Number(def.line) || 0,
+            source: sourceKind,
+          };
+          nodeByCleanId.set(cleanId, symNode);
+          nodes.push(symNode);
+        }
+        symNodeIds.push(cleanId);
+        if (nodeByCleanId.has(relFile)) {
+          pushEdge(relFile, cleanId, 'contains');
+        }
+      }
+      if (symNodeIds.length > 0 && refs.length > 0) {
+        for (const rawRef of refs) {
+          const refFile = toRepoRelPath(rawRef, canonRoot);
+          if (!refFile || TEST_FILE_RE.test(refFile) || !nodeByCleanId.has(refFile)) continue;
+          for (const targetSymId of symNodeIds) {
+            if (targetSymId.startsWith(`${refFile}::`)) continue;
+            pushEdge(refFile, targetSymId, 'references');
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    graph: {
+      relPath,
+      sourceKind,
+      schema,
+      owner,
+      nodes,
+      edges,
+      nodeCount: nodes.length,
+      edgeCount: edges.length,
+    },
+    relPath,
+    reason: null,
+  };
 }
 
+function loadCodeGraphWithReason(canonRoot) {
+  for (const relPath of CODE_GRAPH_CANDIDATES) {
+    const res = loadCodeGraphFileWithReason(canonRoot, relPath);
+    if (res.graph) return res;
+    if (res.reason !== 'absent') return res; // fail-closed on symlink/oversized/corrupt/invalid-schema
+  }
+  return { graph: null, relPath: CREW_GRAPH_REL_PATH, reason: 'absent' };
+}
+
+function loadCodeGraph(canonRoot) {
+  return loadCodeGraphWithReason(canonRoot).graph;
+}
+
+// Backward-compatible alias
 function loadRustyGraphify(canonRoot) {
-  return loadRustyGraphifyWithReason(canonRoot).graph;
+  return loadCodeGraph(canonRoot);
 }
 
 // ---------------------------------------------------------------------------
@@ -594,19 +731,20 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
   const deadline = Date.now() + timeoutMs;
 
   const peer = readPeerContext(canonRoot);
-  const rustyLoad = options.skipRustyGraphify
-    ? { graph: null, reason: 'skipped' }
-    : loadRustyGraphifyWithReason(canonRoot);
-  const rusty = rustyLoad.graph;
+  const skipCodeGraph = Boolean(options.skipCodeGraph || options.skipRustyGraphify);
+  const graphLoad = skipCodeGraph
+    ? { graph: null, relPath: CREW_GRAPH_REL_PATH, reason: 'skipped' }
+    : loadCodeGraphWithReason(canonRoot);
+  const codeGraph = graphLoad.graph;
 
   const dataSourcesUsed = [];
   const gapsFilled = [];
-  if (rusty) {
-    dataSourcesUsed.push(`rustygraphify-out/graph.json (${rusty.nodeCount} nodes, ${rusty.edgeCount} edges)`);
-  } else if (rustyLoad.reason === 'absent' || rustyLoad.reason === 'skipped') {
-    gapsFilled.push('rustygraphify-out/graph.json absent -> built call/import graph via zero-dep multi-language fallback analyzer');
+  if (codeGraph) {
+    dataSourcesUsed.push(`${codeGraph.relPath} (${codeGraph.sourceKind}: ${codeGraph.nodeCount} nodes, ${codeGraph.edgeCount} edges)`);
+  } else if (graphLoad.reason === 'absent' || graphLoad.reason === 'skipped') {
+    gapsFilled.push(`${CREW_GRAPH_REL_PATH} absent -> built call/import graph via zero-dep multi-language fallback analyzer`);
   } else {
-    gapsFilled.push(`rustygraphify-out/graph.json rejected (${rustyLoad.reason}) -> built call/import graph via zero-dep multi-language fallback analyzer`);
+    gapsFilled.push(`${graphLoad.relPath} rejected (${graphLoad.reason}) -> built call/import graph via zero-dep multi-language fallback analyzer`);
   }
 
   if (peer.neckbeard) dataSourcesUsed.push('.neckbeard.json (boundaries & architecture flows)');
@@ -617,14 +755,14 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
   }
   if (peer.edgelord) dataSourcesUsed.push('.edgelord.json (open red-team breaches)');
 
-  // Collect repo files (union of RustyGraphify files + workspace walk so gaps are always filled)
+  // Collect repo files (union of code-graph files + workspace walk so gaps are always filled)
   const walkedFiles = walkRepoSourceFiles(canonRoot, options.maxFiles || MAX_FILES_SCANNED, {
     maxDepth: options.maxWalkDepth || MAX_WALK_DEPTH,
     deadline,
   });
   const allFilesSet = new Set(walkedFiles);
-  if (rusty) {
-    for (const n of rusty.nodes) {
+  if (codeGraph) {
+    for (const n of codeGraph.nodes) {
       if (n.file) allFilesSet.add(n.file);
     }
   }
@@ -669,10 +807,10 @@ function buildAttackSurfaceGraph(repoRoot = process.cwd(), options = {}) {
     }
   };
 
-  // 1. Seed from RustyGraphify if available
-  if (rusty) {
-    for (const n of rusty.nodes) ensureNode(n.id, n);
-    for (const e of rusty.edges) addEdge(e.from, e.to, e.relation);
+  // 1. Seed from code-graph (.crew/graph.json or legacy fallback) if available
+  if (codeGraph) {
+    for (const n of codeGraph.nodes) ensureNode(n.id, n);
+    for (const e of codeGraph.edges) addEdge(e.from, e.to, e.relation);
   }
 
   // 2. Scan source files to fill missing nodes/edges AND enrich EVERY node with entry/guard/sink security semantics
@@ -1136,9 +1274,15 @@ module.exports = {
   MAX_FILES_SCANNED,
   MAX_DEPTH,
   MAX_PATHS,
+  CREW_GRAPH_REL_PATH,
+  PROPELLER_GRAPH_REL_PATH,
+  LEGACY_RUSTYGRAPHIFY_REL_PATH,
+  CODE_GRAPH_CANDIDATES,
   REACHABILITY_FACTORS,
   computeReachabilityFactor,
   toRepoRelPath,
+  loadCodeGraph,
+  loadCodeGraphWithReason,
   loadRustyGraphify,
   analyzeFileSecuritySignals,
   buildAttackSurfaceGraph,

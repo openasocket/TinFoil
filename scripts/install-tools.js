@@ -16,9 +16,27 @@ const { spawnSync } = require('child_process');
 const { SCANNER_CATALOG, detectScannerDbCache, findBinary } = require('../engine/runner');
 const { inspectDatasets, isEnclaveMode } = require('../engine/datasets');
 const { filterWindowsPathext, getHomeDir } = require('../lib/fs-safe');
+const {
+  CREW_GRAPH_GIT_URL,
+  CREW_GRAPH_REPO_URL,
+  FLASHMOB_OWNER,
+  installCrewGraphPrebuilt,
+  readGraphOwner,
+  resolveCrewGraphReleaseAsset,
+} = require('../lib/graph-owner');
 
-const VALID_CATEGORIES = Object.freeze(new Set(['sast', 'sca', 'secrets', 'iac', 'dast', 'static', 'all']));
+const VALID_CATEGORIES = Object.freeze(new Set(['sast', 'sca', 'secrets', 'iac', 'dast', 'static', 'graph', 'all']));
 const STATIC_CATEGORIES = Object.freeze(new Set(['sast', 'sca', 'secrets', 'iac']));
+const COMPANION_TOOL_CATALOG = Object.freeze({
+  'crew-graph': Object.freeze({
+    id: 'crew-graph',
+    name: 'CrewGraph',
+    category: 'graph',
+    binaries: Object.freeze(['crew-graph']),
+    description: 'Standalone pure-Rust 25-language code-graph builder (AGPL-3.0-only) producing .crew/graph.json',
+    homepage: CREW_GRAPH_REPO_URL,
+  }),
+});
 const CORE_SYNC_DATASETS = Object.freeze(['cisa-kev-epss', 'osv-rustsec']);
 const OPTIONAL_INTEL_DATASETS = Object.freeze(['mitre-cwe-capec']);
 const RULES_MIRROR_DATASETS = Object.freeze(['semgrep-rules', 'nuclei-templates']);
@@ -394,10 +412,50 @@ const TOOL_INSTALL_RECIPES = Object.freeze({
       { manager: 'pip', args: ['-m', 'pip', 'install', '--user', 'wapiti3'] },
     ],
   },
+  'crew-graph': {
+    homepage: CREW_GRAPH_REPO_URL,
+    darwin: [
+      {
+        manager: 'prebuilt',
+        args: ['--install-crew-graph-prebuilt'],
+        note: 'Downloads SHA-256-verified prebuilt crew-graph binary from https://github.com/openasocket/crew-graph/releases/latest into ~/.local/bin.',
+      },
+      {
+        manager: 'cargo',
+        args: ['install', '--git', CREW_GRAPH_GIT_URL, '--locked', 'crew-graph'],
+        note: 'Builds crew-graph (25 languages, zero C deps) from source into ~/.cargo/bin (requires Rust 1.80+).',
+      },
+    ],
+    linux: [
+      {
+        manager: 'prebuilt',
+        args: ['--install-crew-graph-prebuilt'],
+        note: 'Downloads SHA-256-verified prebuilt crew-graph binary from https://github.com/openasocket/crew-graph/releases/latest into ~/.local/bin.',
+      },
+      {
+        manager: 'cargo',
+        args: ['install', '--git', CREW_GRAPH_GIT_URL, '--locked', 'crew-graph'],
+        note: 'Builds crew-graph (25 languages, zero C deps) from source into ~/.cargo/bin (requires Rust 1.80+).',
+      },
+    ],
+    win32: [
+      {
+        manager: 'prebuilt',
+        args: ['--install-crew-graph-prebuilt'],
+        note: 'Downloads SHA-256-verified prebuilt crew-graph binary from https://github.com/openasocket/crew-graph/releases/latest into %USERPROFILE%\\.local\\bin.',
+      },
+      {
+        manager: 'cargo',
+        args: ['install', '--git', CREW_GRAPH_GIT_URL, '--locked', 'crew-graph'],
+        note: 'Builds crew-graph (25 languages, zero C deps) from source into %USERPROFILE%\\.cargo\\bin (requires Rust 1.80+).',
+      },
+    ],
+  },
 });
 
 const PACKAGE_MANAGER_BINARIES = Object.freeze({
   brew: ['brew'],
+  cargo: ['cargo'],
   uv: ['uv'],
   pipx: ['pipx'],
   pip: ['python3', 'python', 'py'],
@@ -444,12 +502,14 @@ function findExecutable(binName, env = process.env, options = {}) {
         path.join(home, 'scoop', 'shims'),
         path.join(home, 'go', 'bin'),
         path.join(home, '.local', 'bin'),
+        path.join(home, '.cargo', 'bin'),
       ]
       : [
         '/opt/homebrew/bin',
         '/usr/local/bin',
         '/home/linuxbrew/.linuxbrew/bin',
         path.join(home, '.local', 'bin'),
+        path.join(home, '.cargo', 'bin'),
         path.join(home, 'go', 'bin'),
         '/Applications/ZAP.app/Contents/Java',
       ]);
@@ -485,8 +545,12 @@ function detectPackageManagers(env = process.env, options = {}) {
   return detected;
 }
 
+function getToolSpec(toolId) {
+  return SCANNER_CATALOG[toolId] || COMPANION_TOOL_CATALOG[toolId] || null;
+}
+
 function detectScannerBinary(toolId, env = process.env, options = {}) {
-  const spec = SCANNER_CATALOG[toolId];
+  const spec = getToolSpec(toolId);
   if (!spec) return null;
   const targetPlatform = options.platform || process.platform;
   const sameHostPlatform = targetPlatform === process.platform;
@@ -507,21 +571,23 @@ function normalizePlatform(rawPlatform) {
 }
 
 function selectTargetTools({ tools = [], categories = [] } = {}) {
-  const allIds = Object.keys(SCANNER_CATALOG);
+  const scannerIds = Object.keys(SCANNER_CATALOG);
+  const companionIds = Object.keys(COMPANION_TOOL_CATALOG);
+  const allValidIds = [...scannerIds, ...companionIds];
   if (tools.length > 0) {
-    const unknown = tools.filter((id) => !SCANNER_CATALOG[id]);
+    const unknown = tools.filter((id) => !getToolSpec(id));
     if (unknown.length > 0) {
-      throw new Error(`Unknown scanner tool ID(s): ${unknown.join(', ')}. Valid IDs: ${allIds.join(', ')}`);
+      throw new Error(`Unknown scanner tool ID(s): ${unknown.join(', ')}. Valid IDs: ${allValidIds.join(', ')}`);
     }
     return [...new Set(tools)];
   }
   if (categories.length === 0 || categories.includes('all')) {
-    return allIds;
+    return scannerIds;
   }
   const wantedCats = new Set();
   for (const cat of categories) {
     if (!VALID_CATEGORIES.has(cat)) {
-      throw new Error(`Unknown category "${cat}". Valid categories: sast, sca, secrets, iac, dast, static, all`);
+      throw new Error(`Unknown category "${cat}". Valid categories: sast, sca, secrets, iac, dast, static, graph, all`);
     }
     if (cat === 'static') {
       for (const c of STATIC_CATEGORIES) wantedCats.add(c);
@@ -529,13 +595,15 @@ function selectTargetTools({ tools = [], categories = [] } = {}) {
       wantedCats.add(cat);
     }
   }
-  return allIds.filter((id) => wantedCats.has(SCANNER_CATALOG[id].category));
+  return allValidIds.filter((id) => wantedCats.has(getToolSpec(id).category));
 }
 
 function resolveInstallCommand(toolId, {
   platform = process.platform,
+  arch = process.arch,
   managers = {},
   noSudo = false,
+  fromSource = false,
   isRoot = (typeof process.getuid === 'function' ? process.getuid() === 0 : false),
 } = {}) {
   const plat = normalizePlatform(platform);
@@ -544,6 +612,23 @@ function resolveInstallCommand(toolId, {
   const strategies = recipe[plat] || [];
 
   for (const strat of strategies) {
+    if (strat.manager === 'prebuilt') {
+      if (fromSource) continue;
+      const release = resolveCrewGraphReleaseAsset(plat, arch);
+      if (!release) continue;
+      return {
+        manager: 'prebuilt',
+        binary: process.execPath,
+        args: [__filename, '--install-crew-graph-prebuilt', '--platform', plat, '--arch', String(arch)],
+        display: `prebuilt SHA-256 release (${release.asset})`,
+        releaseAsset: release.asset,
+        archiveUrl: release.archiveUrl,
+        checksumsUrl: release.checksumsUrl,
+        note: strat.note || null,
+        homepage: recipe.homepage,
+      };
+    }
+
     const mgrBin = managers[strat.manager];
     if (!mgrBin) continue;
 
@@ -871,16 +956,42 @@ function buildInstallPlan(options = {}) {
       categories: options.categories || [],
     });
   const noSudo = Boolean(options.noSudo);
+  const fromSource = Boolean(options.fromSource);
+  const arch = options.arch || process.arch;
   const isRoot = typeof options.isRoot === 'boolean'
     ? options.isRoot
     : (typeof process.getuid === 'function' ? process.getuid() === 0 : false);
+  const needsGraphOwnershipCheck = selectedIds.includes('crew-graph');
+  const graphOwner = needsGraphOwnershipCheck
+    ? readGraphOwner({ env, crewConfigDir: options.crewConfigDir })
+    : null;
 
   const items = selectedIds.map((id) => {
-    const spec = SCANNER_CATALOG[id];
+    const spec = getToolSpec(id);
     const installedPath = options.skipDetectInstalled
       ? null
       : detectScannerBinary(id, env, { platform, includeDefaultDirs: options.includeDefaultDirs });
-    const plan = resolveInstallCommand(id, { platform, managers, noSudo, isRoot });
+    if (id === 'crew-graph' && graphOwner && graphOwner.ownedByFlashmob) {
+      return {
+        id,
+        category: spec.category,
+        binaries: spec.binaries,
+        installed: Boolean(installedPath),
+        installedPath: installedPath || null,
+        action: 'managed-by-flashmob',
+        managedBy: FLASHMOB_OWNER,
+        owner: FLASHMOB_OWNER,
+        delegateCommand: 'crew-flashmob graph refresh',
+        manager: null,
+        binary: null,
+        args: [],
+        command: null,
+        note: 'Graph tooling is owned by crew-flashmob ($CREW_CONFIG_DIR/graph-owner.json). Manage or refresh via `crew-flashmob graph build` / `crew-flashmob graph refresh`.',
+        homepage: CREW_GRAPH_REPO_URL,
+        suggestedManagers: [],
+      };
+    }
+    const plan = resolveInstallCommand(id, { platform, arch, managers, noSudo, fromSource, isRoot });
     if (!installedPath && enclave) {
       return {
         id,
@@ -911,6 +1022,7 @@ function buildInstallPlan(options = {}) {
       binary: plan ? plan.binary : null,
       args: plan ? plan.args : [],
       command: plan ? plan.display : null,
+      ...(plan && plan.releaseAsset ? { releaseAsset: plan.releaseAsset } : {}),
       note: plan ? plan.note : null,
       homepage: plan ? plan.homepage : null,
       suggestedManagers: (plan && plan.suggestedManagers) || [],
@@ -983,6 +1095,12 @@ function executeInstallPlan(plan, options = {}) {
   for (const item of plan.items || []) {
     if (item.action === 'already-installed') {
       const rec = { ...item, status: 'skipped-installed', ok: true };
+      results.push(rec);
+      if (onProgress) onProgress(rec);
+      continue;
+    }
+    if (item.action === 'managed-by-flashmob') {
+      const rec = { ...item, status: 'managed-by-flashmob', ok: true };
       results.push(rec);
       if (onProgress) onProgress(rec);
       continue;
@@ -1149,6 +1267,7 @@ function executeInstallPlan(plan, options = {}) {
   const failedCount = results.filter((r) => r.status === 'failed').length;
   const manualCount = results.filter((r) => r.status === 'manual-required').length;
   const enclaveOnlyCount = results.filter((r) => r.status === 'enclave-offline-check-only').length;
+  const managedByFlashmobCount = results.filter((r) => r.status === 'managed-by-flashmob').length;
   return {
     platform: plan.platform,
     dryRun,
@@ -1162,6 +1281,7 @@ function executeInstallPlan(plan, options = {}) {
       failed: failedCount,
       manualRequired: manualCount,
       ...(enclaveOnlyCount > 0 ? { enclaveOfflineOnly: enclaveOnlyCount } : {}),
+      ...(managedByFlashmobCount > 0 ? { managedByFlashmob: managedByFlashmobCount } : {}),
     },
     results,
     ...(datasetSyncReport ? { datasetSync: datasetSyncReport } : {}),
@@ -1340,8 +1460,11 @@ function parseCliArgs(argv = []) {
     rulesSync: false,
     warmDb: false,
     enclave: false,
+    fromSource: false,
+    installCrewGraphPrebuilt: false,
     help: false,
     platform: null,
+    arch: null,
     categories: [],
     tools: [],
   };
@@ -1359,9 +1482,13 @@ function parseCliArgs(argv = []) {
     else if (a === '--rules-sync') opts.rulesSync = true;
     else if (a === '--warm-db') opts.warmDb = true;
     else if (a === '--enclave') opts.enclave = true;
+    else if (a === '--from-source') opts.fromSource = true;
+    else if (a === '--install-crew-graph-prebuilt') opts.installCrewGraphPrebuilt = true;
     else if (a === '-h' || a === '--help') opts.help = true;
     else if (a === '--platform' && argv[i + 1]) opts.platform = argv[++i];
     else if (a.startsWith('--platform=')) opts.platform = a.slice('--platform='.length);
+    else if (a === '--arch' && argv[i + 1]) opts.arch = argv[++i];
+    else if (a.startsWith('--arch=')) opts.arch = a.slice('--arch='.length);
     else if ((a === '--category' || a === '--categories') && argv[i + 1]) {
       opts.categories.push(...argv[++i].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
     } else if (a.startsWith('--category=') || a.startsWith('--categories=')) {
@@ -1388,9 +1515,10 @@ function printUsage() {
     'Options:',
     '  --dry-run                       Preview exact install/sync plan without executing subprocesses',
     '  --check, --list                 Show installed vs. missing status for all 20 scanners',
-    '  --category <list>               Filter by category: sast,sca,secrets,iac,dast,static,all',
-    '  --tools <id[,id...]>            Install specific scanner IDs only (comma-separated)',
+    '  --category <list>               Filter by category: sast,sca,secrets,iac,dast,static,graph,all',
+    '  --tools <id[,id...]>            Install specific tool IDs only (comma-separated, incl. crew-graph)',
     '  --platform <darwin|linux|win32> Override OS target for --dry-run inspection',
+    '  --from-source                   Build crew-graph from source via cargo instead of prebuilt release binary',
     '  --no-sudo                       Skip Linux root package managers (use user-space managers only)',
     '  --fail-fast                     Stop on first install/sync failure (default: continue remaining)',
     '  --datasets                      Check/plan/sync offline exploit-intel datasets (cisa-kev-epss, osv-rustsec)',
@@ -1419,14 +1547,36 @@ function main(argv = process.argv.slice(2)) {
     printUsage();
     process.exit(0);
   }
+  if (opts.installCrewGraphPrebuilt) {
+    if (isEnclaveMode(process.env, { enclave: opts.enclave ? true : undefined })) {
+      console.error('[tinfoil-install-tools] Refusing remote crew-graph release download in enclave mode.');
+      process.exit(1);
+    }
+    installCrewGraphPrebuilt({
+      env: process.env,
+      platform: opts.platform || process.platform,
+      arch: opts.arch || process.arch,
+    })
+      .then((res) => {
+        if (opts.json) process.stdout.write(`${JSON.stringify({ ok: true, ...res })}\n`);
+        else console.log(`[tinfoil-install-tools] Installed crew-graph (${res.asset}, sha256=${res.sha256.slice(0, 12)}...) to ${res.installedPath}`);
+      })
+      .catch((err) => {
+        console.error(`[tinfoil-install-tools] ${err.message}`);
+        process.exit(1);
+      });
+    return;
+  }
 
   let plan;
   try {
     plan = buildInstallPlan({
       platform: opts.platform || process.platform,
+      arch: opts.arch || process.arch,
       categories: opts.categories,
       tools: opts.tools,
       noSudo: opts.noSudo,
+      fromSource: opts.fromSource,
       datasets: opts.datasets,
       rulesSync: opts.rulesSync,
       warmDb: opts.warmDb,
@@ -1453,6 +1603,8 @@ function main(argv = process.argv.slice(2)) {
       if (opts.json) return;
       if (rec.status === 'skipped-installed') {
         console.log(`  [ok]      ${rec.id.padEnd(13)} (${rec.category.padEnd(7)}) already installed at ${rec.installedPath}`);
+      } else if (rec.status === 'managed-by-flashmob') {
+        console.log(`  [owner]   ${rec.id.padEnd(13)} (${rec.category.padEnd(7)}) managed by crew-flashmob (use \`crew-flashmob graph refresh\`)`);
       } else if (rec.status === 'would-install') {
         console.log(`  [plan]    ${rec.id.padEnd(13)} (${rec.category.padEnd(7)}) -> ${rec.command}`);
       } else if (rec.status === 'enclave-offline-check-only') {
@@ -1535,6 +1687,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  COMPANION_TOOL_CATALOG,
   TOOL_INSTALL_RECIPES,
   PACKAGE_MANAGER_BINARIES,
   VALID_CATEGORIES,

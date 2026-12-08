@@ -7,8 +7,12 @@ const os = require('os');
 const path = require('path');
 
 const {
+  CREW_GRAPH_REL_PATH,
+  LEGACY_RUSTYGRAPHIFY_REL_PATH,
   MAX_GRAPH_JSON_BYTES,
+  PROPELLER_GRAPH_REL_PATH,
   buildAttackSurfaceGraph,
+  loadCodeGraph,
   loadRustyGraphify,
   renderAttackGraphMermaid,
   toRepoRelPath,
@@ -113,7 +117,7 @@ test('zero external tools installed: fallback analyzer traces multi-hop unguarde
   const surface = buildAttackSurfaceGraph(repo);
 
   assert.equal(surface.dataSourcesUsed.length, 0);
-  assert.ok(surface.gapsFilled.some((g) => g.includes('rustygraphify-out/graph.json absent')));
+  assert.ok(surface.gapsFilled.some((g) => g.includes('.crew/graph.json absent')));
   assert.ok(surface.gapsFilled.some((g) => g.includes('.neckbeard.json absent')));
   assert.ok(surface.stats.attackPaths >= 2, `expected >= 2 paths, got ${surface.stats.attackPaths}`);
 
@@ -195,6 +199,89 @@ test('fuses rustygraphify-out/graph.json + .neckbeard.json + VIBES PRISM while s
   assert.ok(sqliPath);
   assert.equal(sqliPath.crossesBridge, true);
   assert.equal(sqliPath.prismRisk, 0.91);
+});
+
+test('prioritizes .crew/graph.json (crew.code-graph.v1 with nodes[].file & edges[].from/to) over .propellerhead-graph/graph.json and rustygraphify-out/graph.json', (t) => {
+  const repo = mkSampleApp();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+
+  // Seed all three graph paths so we verify strict precedence:
+  // .crew/graph.json -> .propellerhead-graph/graph.json -> rustygraphify-out/graph.json
+  fs.mkdirSync(path.join(repo, '.crew'), { recursive: true });
+  fs.mkdirSync(path.join(repo, '.propellerhead-graph'), { recursive: true });
+  fs.mkdirSync(path.join(repo, 'rustygraphify-out'), { recursive: true });
+
+  fs.writeFileSync(path.join(repo, 'rustygraphify-out', 'graph.json'), JSON.stringify({
+    nodes: [{ id: 'v2:src/dead/legacy.js', source_file: 'src/dead/legacy.js' }],
+    edges: [],
+  }));
+  fs.writeFileSync(path.join(repo, '.propellerhead-graph', 'graph.json'), JSON.stringify({
+    schema: 'propellerhead.code-graph.v1',
+    nodes: [
+      { id: 'src/routes/export.js', file: 'src/routes/export.js', language: 'javascript' },
+      { id: 'src/services/files.js', file: 'src/services/files.js', language: 'javascript' },
+    ],
+    edges: [
+      { from: 'src/routes/export.js', to: 'src/services/files.js', relation: 'imports', weight: 1 },
+    ],
+  }));
+  fs.writeFileSync(path.join(repo, '.crew', 'graph.json'), JSON.stringify({
+    schema: 'crew.code-graph.v1',
+    owner: 'crew-flashmob',
+    nodes: [
+      { id: 'src/routes/orders.js', file: path.join(repo, 'src/routes/orders.js'), language: 'javascript' },
+      { id: 'src/services/orders.js', file: path.join(repo, 'src/services/orders.js'), language: 'javascript' },
+      { id: 'src/db/sql.js', file: path.join(repo, 'src/db/sql.js'), language: 'javascript' },
+    ],
+    edges: [
+      { from: 'src/routes/orders.js', to: 'src/services/orders.js', relation: 'imports', weight: 1 },
+      { from: 'src/services/orders.js', to: 'src/db/sql.js', relation: 'imports', weight: 1 },
+    ],
+    symbols: {
+      runOrderSql: {
+        definitions: [{ file: path.join(repo, 'src/db/sql.js'), kind: 'function', line: 2, exported: true }],
+        referencedIn: [path.join(repo, 'src/services/orders.js')],
+      },
+    },
+  }));
+
+  // 1. .crew/graph.json wins first
+  const loadedCrew = loadCodeGraph(repo);
+  assert.ok(loadedCrew);
+  assert.equal(loadedCrew.relPath, CREW_GRAPH_REL_PATH);
+  assert.equal(loadedCrew.sourceKind, 'crew-graph');
+  assert.equal(loadedCrew.schema, 'crew.code-graph.v1');
+  assert.equal(loadedCrew.owner, 'crew-flashmob');
+  assert.ok(loadedCrew.edges.some((e) => e.from === 'src/routes/orders.js' && e.to === 'src/services/orders.js' && e.relation === 'imports'));
+  assert.ok(loadedCrew.edges.some((e) => e.from === 'src/services/orders.js' && e.to === 'src/db/sql.js::runOrderSql' && e.relation === 'references'));
+
+  const surfaceCrew = buildAttackSurfaceGraph(repo);
+  assert.ok(surfaceCrew.dataSourcesUsed.some((s) => s.includes('.crew/graph.json (crew-graph:')));
+  assert.ok(!JSON.stringify(surfaceCrew).includes(repo), 'RT-GATE-01: absolute paths stripped from crew-graph nodes');
+  assert.equal(checkCrewStoreJson(surfaceCrew), null);
+
+  // 2. Removing .crew/graph.json falls back to .propellerhead-graph/graph.json (read-only legacy)
+  fs.unlinkSync(path.join(repo, '.crew', 'graph.json'));
+  const loadedProp = loadCodeGraph(repo);
+  assert.ok(loadedProp);
+  assert.equal(loadedProp.relPath, PROPELLER_GRAPH_REL_PATH);
+  assert.equal(loadedProp.sourceKind, 'propeller-graph');
+  assert.ok(loadedProp.edges.some((e) => e.from === 'src/routes/export.js' && e.to === 'src/services/files.js'));
+
+  // 3. Removing .propellerhead-graph/graph.json falls back to rustygraphify-out/graph.json (read-only legacy)
+  fs.unlinkSync(path.join(repo, '.propellerhead-graph', 'graph.json'));
+  const loadedLegacy = loadCodeGraph(repo);
+  assert.ok(loadedLegacy);
+  assert.equal(loadedLegacy.relPath, LEGACY_RUSTYGRAPHIFY_REL_PATH);
+  assert.equal(loadedLegacy.sourceKind, 'rustygraphify');
+
+  // 4. Symlinked .crew/graph.json fails closed instead of silently falling through to legacy graph
+  const outside = path.join(mkTmpRepo(t, 'tinfoil-crew-sym-out-'), 'evil.json');
+  fs.writeFileSync(outside, JSON.stringify({ nodes: [], edges: [] }));
+  fs.symlinkSync(outside, path.join(repo, '.crew', 'graph.json'));
+  assert.equal(loadCodeGraph(repo), null);
+  const symSurface = buildAttackSurfaceGraph(repo);
+  assert.ok(symSurface.gapsFilled.some((g) => g.includes('.crew/graph.json rejected (symlink rejected)')));
 });
 
 test('correlator attaches reachability, boosts unguarded findings, flags unreachable static-only, and CLI graph emits artifacts + threat model', async () => {

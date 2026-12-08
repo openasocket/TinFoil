@@ -49,7 +49,7 @@ Attempting to write and maintain 30 bespoke parser engines creates brittle bloat
           │
           ▼
 [2. Enrich from Crew]   ──► Read .neckbeard.json (boundaries, [ext]->[int] bridges, arch flows)
-                            Read rustygraphify-out/graph.json + engine/attack-graph.js reachability enrichment
+                            Read .crew/graph.json (crew-graph; legacy fallback .propellerhead-graph/graph.json -> rustygraphify-out/graph.json) + engine/attack-graph.js reachability enrichment
                             Read .ai-audit/annotations.jsonl (VIBES PRISM risk_score >= 0.60)
                             Read .edgelord.json (existing red-team breaches)
           │

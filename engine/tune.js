@@ -47,7 +47,7 @@ const SKIP_DIRS = new Set([
   '.git', 'node_modules', 'target', 'dist', 'build', 'out', 'coverage', '.next', '.nuxt',
   '.venv', 'venv', '__pycache__', 'vendor', 'sources', 'eval-fixtures', '.local',
   '.security-audit', 'security-audit',
-  'rustygraphify-out', '.maestro', '.sloptimize', '.ai-audit', '.cache',
+  '.crew', '.propellerhead-graph', 'rustygraphify-out', '.maestro', '.sloptimize', '.ai-audit', '.cache',
 ]);
 
 const EXT_TO_LANG = Object.freeze({
@@ -405,7 +405,7 @@ function analyzeRepoForTuning(repoRoot, options = {}) {
   const peer = options.peer || readPeerContext(canonicalRoot);
   const attackSurface = options.attackSurface !== undefined
     ? options.attackSurface
-    : buildAttackSurfaceGraph(canonicalRoot, { skipRustyGraphify: Boolean(options.skipRustyGraphify) });
+    : buildAttackSurfaceGraph(canonicalRoot, { skipCodeGraph: Boolean(options.skipCodeGraph || options.skipRustyGraphify) });
 
   const languages = new Set();
   const frameworks = new Set();
@@ -1714,14 +1714,17 @@ function generateCustomConfigs({
   codeqlDb = null,
   dockerfile = null,
   excludeDirs = undefined,
+  skipCodeGraph = false,
   skipRustyGraphify = false,
   env = process.env,
 } = {}) {
+  const effectiveSkipCodeGraph = Boolean(skipCodeGraph || skipRustyGraphify);
   const profile = analyzeRepoForTuning(repoRoot, {
     attackSurface: attackSurface || undefined,
     outDir,
     excludeDirs,
-    skipRustyGraphify,
+    skipCodeGraph: effectiveSkipCodeGraph,
+    skipRustyGraphify: effectiveSkipCodeGraph,
   });
 
   // Smart applicability selection is the DEFAULT unless explicit tools or allScanners=true are provided

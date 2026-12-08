@@ -105,9 +105,12 @@ node scripts/install-tools.js --datasets --rules-sync
 node scripts/install-tools.js
 # or: npm run install:tools
 
-# Install only static/SCA/secret/IaC scanners or specific tools:
+# Install only static/SCA/secret/IaC scanners, specific tools, or standalone crew-graph (solo mode):
 node scripts/install-tools.js --category static
 node scripts/install-tools.js --tools semgrep,trivy,gitleaks,nuclei
+node scripts/install-tools.js --tools crew-graph
+# (Uses SHA-256-verified prebuilt release binary from https://github.com/openasocket/crew-graph or --from-source via cargo;
+#  automatically defers to crew-flashmob when $CREW_CONFIG_DIR/graph-owner.json has owner="crew-flashmob".)
 
 # Linux user-space only (skip sudo/system package managers):
 node scripts/install-tools.js --no-sudo

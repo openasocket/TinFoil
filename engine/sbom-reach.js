@@ -73,7 +73,7 @@ const SKIP_DIRS = new Set([
   '.git', 'node_modules', 'target', 'dist', 'build', 'out', 'coverage', '.next', '.nuxt',
   '.venv', 'venv', '__pycache__', 'vendor', 'sources', 'eval-fixtures', '.local',
   '.security-audit', 'security-audit',
-  'rustygraphify-out', '.maestro', '.sloptimize', '.ai-audit', '.cache',
+  '.crew', '.propellerhead-graph', 'rustygraphify-out', '.maestro', '.sloptimize', '.ai-audit', '.cache',
 ]);
 
 const JS_TS_EXTS = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts']);

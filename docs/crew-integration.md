@@ -39,7 +39,7 @@ Before running its own reconnaissance, `TinFoil`'s `hooks/peer-bridge.js` reads 
 | `load` | `hooks/peer-bridge.js` reads `load` only (not `boundaryLoad`) to display in the 1-line peer status banner; DAST rate-limit ceilings are NOT auto-calibrated from `.neckbeard.json` | `engine/dast-gate.js` defaults (`maxRps: 10` loopback / `maxRps: 5` remote scope) |
 
 TinFoil also opportunistically reads:
-- **`rustygraphify-out/graph.json` (RustyGraphify):** Read-only opportunistic ingestion by `engine/attack-graph.js` (bounded `<= 24 MiB`, symlink-safe) to enrich code-flow & reachability paths when present.
+- **`.crew/graph.json` (`crew-graph`, `crew.code-graph.v1`):** Read-only opportunistic ingestion by `engine/attack-graph.js` (bounded `<= 24 MiB`, symlink-safe; with read-only legacy fallbacks `.propellerhead-graph/graph.json` → `rustygraphify-out/graph.json`) to enrich code-flow & reachability paths when present. Solo mode builds with `crew-graph build --json --owner tinfoil --respect-owner` (installed via `node scripts/install-tools.js --tools crew-graph` from `https://github.com/openasocket/crew-graph`); when `$CREW_CONFIG_DIR/graph-owner.json` has `owner: "crew-flashmob"`, TinFoil reads `.crew/graph.json` read-only and delegates refreshes to `crew-flashmob graph refresh`.
 - **`.ai-audit/annotations.jsonl` (VIBES):** Boosts priority for files with PRISM `risk_score >= 0.60` (bounded read, no symlink follow).
 - **`.edgelord.json` (EdgeLord):** Imports open red-team breaches as corroborating evidence so TinFoil does not re-fuzz already-proven exploits.
 

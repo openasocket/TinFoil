@@ -14,10 +14,12 @@ const {
 } = require('./dast-gate');
 const {
   SCANNER_CATALOG,
+  detectCodeGraphTools,
   detectInstalledScanners,
   formatNotChecked,
   runScanner,
 } = require('./runner');
+const { checkGraphOwnership } = require('../lib/graph-owner');
 const { ingestFile } = require('./ingest');
 const { readBoundedIngestText } = require('./ingest/common');
 const { correlateFindings, reverifyFindings } = require('./correlate');
@@ -256,6 +258,7 @@ function parseArgs(argv = []) {
     touched: [],
     rainmaker: false,
     noGraph: false,
+    skipCodeGraph: false,
     skipRustyGraphify: false,
     maxDepth: 8,
     maxPaths: 500,
@@ -307,7 +310,10 @@ function parseArgs(argv = []) {
     else if (a === '--max-depth' && argv[i + 1]) opts.maxDepth = Math.min(32, Math.max(1, Number(argv[++i]) || 8));
     else if (a === '--max-paths' && argv[i + 1]) opts.maxPaths = Math.min(5000, Math.max(1, Number(argv[++i]) || 500));
     else if (a === '--no-graph') opts.noGraph = true;
-    else if (a === '--skip-rustygraphify') opts.skipRustyGraphify = true;
+    else if (a === '--skip-code-graph' || a === '--skip-rustygraphify') {
+      opts.skipCodeGraph = true;
+      opts.skipRustyGraphify = true;
+    }
     else if (a === '--human-confirmed') opts.humanConfirmed = true;
     else if (a === '--rainmaker') opts.rainmaker = true;
     else if (a === '--json') opts.json = true;
@@ -367,9 +373,19 @@ async function runCli(argv = process.argv.slice(2)) {
 
   if (opts.cmd === 'tools' || opts.cmd === 'doctor' || opts.cmd === 'inventory') {
     const res = detectInstalledScanners(process.env);
+    const codeGraphTools = detectCodeGraphTools(process.env);
+    let codeGraphOwnership = null;
+    try {
+      codeGraphOwnership = checkGraphOwnership({ env: process.env, cwd: opts.repo });
+    } catch (err) {
+      codeGraphOwnership = {
+        ownedByFlashmob: false,
+        error: err && err.message ? err.message : 'failed to inspect graph ownership',
+      };
+    }
     let applicability = null;
     try {
-      const profile = analyzeRepoForTuning(opts.repo, { skipRustyGraphify: opts.skipRustyGraphify });
+      const profile = analyzeRepoForTuning(opts.repo, { skipCodeGraph: opts.skipCodeGraph, skipRustyGraphify: opts.skipRustyGraphify });
       applicability = selectApplicableScanners(profile, {
         targetUrl: opts.target || null,
         codeqlDb: opts.codeqlDb,
@@ -381,6 +397,10 @@ async function runCli(argv = process.argv.slice(2)) {
       exitCode: 0,
       data: {
         ...res,
+        codeGraph: {
+          ...codeGraphTools,
+          ownership: codeGraphOwnership,
+        },
         notChecked: formatNotChecked(res.missing),
         ...(applicability ? {
           smartSelectionDefault: true,

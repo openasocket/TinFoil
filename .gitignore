@@ -12,6 +12,8 @@ node_modules/
 .sloptimize/
 .maestro/
 .crew/
+.propellerhead-graph/
+rustygraphify-out/
 *.log
 .ai-audit/
 .agents/hooks.json
