@@ -256,22 +256,61 @@ function isPromptRelevantToTinfoil(promptText) {
   return TINFOIL_RELEVANCE_RE.test(String(promptText || ''));
 }
 
+function extractAgentType(input) {
+  if (!input || typeof input !== 'object') return '';
+  return String(
+    input.agent_type ||
+    input.subagent_type ||
+    input.agent_name ||
+    input.agent ||
+    input.agentType ||
+    input.subagentType ||
+    input.agentName ||
+    ''
+  ).trim().toLowerCase();
+}
+
+function matchesPersonaAgentType(personaId, rawType) {
+  const id = String(personaId || 'tinfoil').trim().toLowerCase();
+  const type = String(rawType || '').trim().toLowerCase();
+  if (!id || !type) return false;
+  if (
+    type === id ||
+    type.startsWith(`${id}-`) ||
+    type.endsWith(`-${id}`) ||
+    type.startsWith(`${id}:`) ||
+    type.endsWith(`:${id}`)
+  ) {
+    return true;
+  }
+  const colonIdx = type.lastIndexOf(':');
+  if (colonIdx !== -1) {
+    const local = type.slice(colonIdx + 1);
+    if (local === id || local.startsWith(`${id}-`) || local.endsWith(`-${id}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isSubagentTargetingSelf(personaId, input) {
-  const id = String(personaId || 'tinfoil').toLowerCase();
-  const type = String((input && (input.agent_type || input.subagent_type || input.agent_name || input.agent)) || '').toLowerCase();
-  return type === id || type.startsWith(`${id}-`) || type.endsWith(`-${id}`);
+  const id = String(personaId || 'tinfoil').trim().toLowerCase();
+  const type = extractAgentType(input);
+  return matchesPersonaAgentType(id, type);
 }
 
 function isSubagentUtilityOrSibling(personaId, input, ensembleInfo) {
-  const id = String(personaId || 'tinfoil').toLowerCase();
-  const type = String((input && (input.agent_type || input.subagent_type || input.agent_name || input.agent)) || '').toLowerCase();
+  const id = String(personaId || 'tinfoil').trim().toLowerCase();
+  const type = extractAgentType(input);
   if (!type) return false;
-  if (UTILITY_SUBAGENTS.has(type)) return true;
-  if (isSubagentTargetingSelf(id, input)) return false;
+  const colonIdx = type.lastIndexOf(':');
+  const local = colonIdx !== -1 ? type.slice(colonIdx + 1) : type;
+  if (UTILITY_SUBAGENTS.has(type) || UTILITY_SUBAGENTS.has(local)) return true;
+  if (matchesPersonaAgentType(id, type)) return false;
   const peers = (ensembleInfo && ensembleInfo.installedPeers) || [];
   for (const p of peers) {
     const pid = typeof p === 'string' ? p : (p && p.id);
-    if (pid && pid !== id && (type === pid || type.startsWith(`${pid}-`))) return true;
+    if (pid && pid !== id && matchesPersonaAgentType(pid, type)) return true;
   }
   return false;
 }
@@ -300,6 +339,8 @@ module.exports = {
   resolveSessionPersona,
   resolveActivation,
   isPromptRelevantToTinfoil,
+  extractAgentType,
+  matchesPersonaAgentType,
   isSubagentTargetingSelf,
   isSubagentUtilityOrSibling,
   formatCrewRosterBanner,

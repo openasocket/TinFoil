@@ -40,6 +40,7 @@ const PROTECTED_DAST_FILES = new Set([
   'dast-authorization-attestation.json',
   'dast-authorization-attestation.md',
 ]);
+const PROTECTED_DAST_RE = /\b(?:dast-scope\.local\.json|dast-authorization-attestation\.(?:json|md))\b/i;
 
 function getProtectedSiblingStoreSet(env = process.env) {
   const dyn = getDynamicPeerStoreFiles('tinfoil', env);
@@ -57,7 +58,28 @@ function getAllowedOutDir(env = process.env) {
   return raw;
 }
 
-function classifyWriteTarget(rawPath, cwd = process.cwd(), env = process.env) {
+function resolvesInsideRootViaSymlink(abs, canonRoot) {
+  let cur = path.dirname(abs);
+  const tail = [path.basename(abs)];
+  while (cur && cur !== path.dirname(cur)) {
+    if (fs.existsSync(cur)) {
+      try {
+        const realDir = fs.realpathSync(cur);
+        const realAbs = path.join(realDir, ...tail.reverse());
+        const realRel = path.relative(canonRoot, realAbs).split(path.sep).join('/');
+        return !realRel.startsWith('..') && !path.isAbsolute(realRel);
+      } catch {
+        return true;
+      }
+    }
+    tail.push(path.basename(cur));
+    cur = path.dirname(cur);
+  }
+  return false;
+}
+
+function classifyWriteTarget(rawPath, cwd = process.cwd(), env = process.env, options = {}) {
+  const enforceReadOnlyFence = options.enforceReadOnlyFence !== false;
   const s = String(rawPath || '').trim();
   if (!s || s.includes('\0')) return { allowed: false, kind: 'invalid-path', reason: 'empty or invalid target path' };
 
@@ -66,7 +88,30 @@ function classifyWriteTarget(rawPath, cwd = process.cwd(), env = process.env) {
   const rel = path.relative(canonRoot, abs).split(path.sep).join('/');
 
   if (rel.startsWith('..') || path.isAbsolute(rel)) {
-    return { allowed: false, kind: 'outside-repo', reason: 'TinFoil refuses writes outside the repository root' };
+    if (enforceReadOnlyFence) {
+      return { allowed: false, kind: 'outside-repo', reason: 'TinFoil refuses writes outside the repository root' };
+    }
+    const baseOutsideLower = path.basename(abs).toLowerCase();
+    if (PROTECTED_DAST_FILES.has(baseOutsideLower)) {
+      return {
+        allowed: false,
+        kind: 'dast-attestation-protected',
+        reason: `TinFoil blocks model/tool writes to ${path.basename(abs)} (Scoped & Attested gate requires human-authored scope and interactive human attestation)`,
+      };
+    }
+    try {
+      assertNotSymlinkIfExists(abs, 'write target');
+    } catch (err) {
+      return { allowed: false, kind: 'symlink', reason: `TinFoil refuses symlink escape: ${err.message}` };
+    }
+    if (resolvesInsideRootViaSymlink(abs, canonRoot)) {
+      return {
+        allowed: false,
+        kind: 'symlink',
+        reason: 'TinFoil refuses symlink escape resolving back inside the repository root',
+      };
+    }
+    return { allowed: true, kind: 'crew-outside-repo', rel };
   }
 
   try {
@@ -95,6 +140,9 @@ function classifyWriteTarget(rawPath, cwd = process.cwd(), env = process.env) {
   const siblingStores = getProtectedSiblingStoreSet(env);
   const siblingStoresLower = new Set([...siblingStores].map((x) => x.toLowerCase()));
   if (siblingStoresLower.has(relLower) || (/^\.[a-z0-9-]+\.json$/i.test(rel) && relLower !== '.tinfoil.json')) {
+    if (!enforceReadOnlyFence) {
+      return { allowed: true, kind: 'crew-sibling-store', rel };
+    }
     return { allowed: false, kind: 'sibling-store', reason: `TinFoil cannot mutate sibling Crew store or policy file (${rel})` };
   }
 
@@ -108,6 +156,10 @@ function classifyWriteTarget(rawPath, cwd = process.cwd(), env = process.env) {
   const outDirLower = outDir.toLowerCase();
   if (relLower === outDirLower || relLower.startsWith(`${outDirLower}/`)) {
     return { allowed: true, kind: 'artifact-dir', rel };
+  }
+
+  if (!enforceReadOnlyFence) {
+    return { allowed: true, kind: 'crew-writable', rel };
   }
 
   return {
@@ -272,7 +324,23 @@ function hasInlineOpenWriteCall(text) {
   return false;
 }
 
-function checkShellCommandMutation(command, cwd = process.cwd(), env = process.env) {
+function touchesAlwaysProtectedShellTarget(text) {
+  const s = String(text || '');
+  return /\.ai-audit\b/i.test(s) || PROTECTED_DAST_RE.test(s);
+}
+
+function touchesSymlinkProtectedShellTarget(text, env = process.env) {
+  const s = String(text || '');
+  if (touchesAlwaysProtectedShellTarget(s)) return true;
+  if (/\.tinfoil\.json\b/i.test(s) || /\.rainmaker-inbox\.jsonl\b/i.test(s) || /\.security-audit\b/i.test(s)) {
+    return true;
+  }
+  const outDir = getAllowedOutDir(env).toLowerCase();
+  return s.toLowerCase().includes(outDir);
+}
+
+function checkShellCommandMutation(command, cwd = process.cwd(), env = process.env, options = {}) {
+  const enforceReadOnlyFence = options.enforceReadOnlyFence !== false;
   const cmd = String(command || '');
   const dequoted = dequoteShellCommand(cmd);
 
@@ -288,19 +356,25 @@ function checkShellCommandMutation(command, cwd = process.cwd(), env = process.e
 
   // RT-04: Block symlinks (ln), in-place editors (sed -i/--in-place, perl -i), patchers, git workspace mutations, sponge, dd of=, and inline script file writers
   if (/\bln\b/.test(cmd)) {
-    return 'TinFoil read-only fence blocks symlink/link creation via ln';
+    if (enforceReadOnlyFence || touchesSymlinkProtectedShellTarget(dequoted, env)) {
+      return 'TinFoil read-only fence blocks symlink/link creation via ln';
+    }
   }
   if (
     hasCommandFlagInSegments(cmd, /[|;\n]/, /\bsed\b/, /(?:\s-[a-zA-Z]*i|--in-place\b)/) ||
     hasCommandFlagInSegments(cmd, /[|;\n]/, /\bperl\b/, /\s-[a-zA-Z]*i/)
   ) {
-    return 'TinFoil read-only fence blocks in-place source file mutation commands';
+    if (enforceReadOnlyFence || touchesAlwaysProtectedShellTarget(dequoted)) {
+      return 'TinFoil read-only fence blocks in-place source file mutation commands';
+    }
   }
   if (
     /\b(?:git\s+(?:apply|checkout|restore|clean|rm|mv|reset|revert|merge|rebase|switch|stash)|patch|sponge)\b/.test(cmd) ||
     hasCommandFlagInSegments(cmd, /[|;\n]/, /\bdd\s+/, /\bof=/)
   ) {
-    return 'TinFoil read-only fence blocks in-place source file mutation commands';
+    if (enforceReadOnlyFence || touchesAlwaysProtectedShellTarget(dequoted)) {
+      return 'TinFoil read-only fence blocks in-place source file mutation commands';
+    }
   }
   if (
     /\b(?:node\s+(?:-e|--eval)\b|python3?\s+-c\b|ruby\s+-e\b|perl\s+-e\b)/.test(cmd) &&
@@ -309,7 +383,9 @@ function checkShellCommandMutation(command, cwd = process.cwd(), env = process.e
       hasInlineOpenWriteCall(cmd)
     )
   ) {
-    return 'TinFoil read-only fence blocks inline script file mutation commands';
+    if (enforceReadOnlyFence || touchesAlwaysProtectedShellTarget(dequoted)) {
+      return 'TinFoil read-only fence blocks inline script file mutation commands';
+    }
   }
 
   const siblingStoresLower = new Set([...getProtectedSiblingStoreSet(env)].map((x) => x.toLowerCase()));
@@ -330,9 +406,12 @@ function checkShellCommandMutation(command, cwd = process.cwd(), env = process.e
       const target = m[1];
       if (!target || target === '/dev/null' || target.startsWith('&')) continue;
       if (/[$`]/.test(target)) {
-        return 'TinFoil read-only fence blocks dynamic shell variable redirection target';
+        if (enforceReadOnlyFence || touchesAlwaysProtectedShellTarget(sub)) {
+          return 'TinFoil read-only fence blocks dynamic shell variable redirection target';
+        }
+        continue;
       }
-      const cls = classifyWriteTarget(target, effectiveCwd, env);
+      const cls = classifyWriteTarget(target, effectiveCwd, env, { enforceReadOnlyFence });
       if (!cls.allowed) return cls.reason;
     }
 
@@ -356,8 +435,13 @@ function checkShellCommandMutation(command, cwd = process.cwd(), env = process.e
       for (const a of args) {
         if (!a || a === '-' || a.startsWith('-')) continue;
         if (a === '/dev/null') continue;
-        if (/[$`]/.test(a)) return 'TinFoil read-only fence blocks dynamic tee target';
-        const cls = classifyWriteTarget(a, effectiveCwd, env);
+        if (/[$`]/.test(a)) {
+          if (enforceReadOnlyFence || touchesAlwaysProtectedShellTarget(sub)) {
+            return 'TinFoil read-only fence blocks dynamic tee target';
+          }
+          continue;
+        }
+        const cls = classifyWriteTarget(a, effectiveCwd, env, { enforceReadOnlyFence });
         if (!cls.allowed) return cls.reason;
       }
       continue;
@@ -365,15 +449,20 @@ function checkShellCommandMutation(command, cwd = process.cwd(), env = process.e
 
     // Validate path operands of destructive/mutating shell commands against classifyWriteTarget
     if (bin === 'rm' || bin === 'mv' || bin === 'cp' || bin === 'touch' || bin === 'chmod' || bin === 'truncate' || bin === 'install' || bin === 'rsync') {
-      // Case-insensitive quick check for protected sibling stores or .ai-audit anywhere in the command
+      // Case-insensitive quick check for protected sibling stores or .ai-audit / DAST authorization files
       const subLower = sub.toLowerCase();
-      for (const st of siblingStoresLower) {
-        if (subLower.includes(st)) {
-          return `TinFoil read-only fence blocks shell mutation of sibling Crew store (${st})`;
+      if (enforceReadOnlyFence) {
+        for (const st of siblingStoresLower) {
+          if (subLower.includes(st)) {
+            return `TinFoil read-only fence blocks shell mutation of sibling Crew store (${st})`;
+          }
         }
       }
       if (/\.ai-audit\b/i.test(sub)) {
         return 'TinFoil read-only fence blocks shell mutation of .ai-audit/**';
+      }
+      if (PROTECTED_DAST_RE.test(sub)) {
+        return 'TinFoil blocks shell mutation of protected DAST authorization files';
       }
 
       const operands = [];
@@ -430,13 +519,19 @@ function checkShellCommandMutation(command, cwd = process.cwd(), env = process.e
       }
 
       if (targetsToCheck.length === 0) {
-        return `TinFoil read-only fence blocks ambiguous ${bin} mutation command`;
+        if (enforceReadOnlyFence) {
+          return `TinFoil read-only fence blocks ambiguous ${bin} mutation command`;
+        }
+        continue;
       }
       for (const target of targetsToCheck) {
         if (/[$`]/.test(target)) {
-          return `TinFoil read-only fence blocks dynamic ${bin} target (${target})`;
+          if (enforceReadOnlyFence) {
+            return `TinFoil read-only fence blocks dynamic ${bin} target (${target})`;
+          }
+          continue;
         }
-        const cls = classifyWriteTarget(target, effectiveCwd, env);
+        const cls = classifyWriteTarget(target, effectiveCwd, env, { enforceReadOnlyFence });
         if (!cls.allowed) return cls.reason;
       }
     }
@@ -590,9 +685,26 @@ function checkDastShellCommand(command, cwd = process.cwd(), env = process.env) 
   return null;
 }
 
+function resolveGuardPolicy(act, input = null) {
+  if (act && act.mode === 'off') {
+    return { active: false, enforceReadOnlyFence: false, scope: 'off' };
+  }
+  if (_act.isSubagentTargetingSelf('tinfoil', input)) {
+    return { active: true, enforceReadOnlyFence: true, scope: 'self-subagent' };
+  }
+  if (!act || !act.active) {
+    return { active: false, enforceReadOnlyFence: false, scope: 'standby' };
+  }
+  if (act.mode === 'crew') {
+    return { active: true, enforceReadOnlyFence: false, scope: 'crew-coexistence' };
+  }
+  return { active: true, enforceReadOnlyFence: true, scope: act.mode || 'explicit' };
+}
+
 function evaluateGuard(toolName, toolInput = {}, options = {}) {
   const cwd = options.cwd || process.cwd();
   const env = options.env || process.env;
+  const enforceReadOnlyFence = options.enforceReadOnlyFence !== false;
 
   if (WRITE_TOOLS.has(toolName)) {
     // Handle Codex apply_patch multi-file input + Antigravity/Cursor/OpenCode/Pi path keys
@@ -631,7 +743,7 @@ function evaluateGuard(toolName, toolInput = {}, options = {}) {
     }
 
     for (const tp of targetPaths) {
-      const cls = classifyWriteTarget(tp, cwd, env);
+      const cls = classifyWriteTarget(tp, cwd, env, { enforceReadOnlyFence });
       if (!cls.allowed) {
         return { allow: false, kind: cls.kind || 'readonly-source', reason: cls.reason };
       }
@@ -652,7 +764,7 @@ function evaluateGuard(toolName, toolInput = {}, options = {}) {
     const dastErr = checkDastShellCommand(command, cwd, env);
     if (dastErr) return { allow: false, kind: 'dast-scope', reason: dastErr };
 
-    const mutErr = checkShellCommandMutation(command, cwd, env);
+    const mutErr = checkShellCommandMutation(command, cwd, env, { enforceReadOnlyFence });
     if (mutErr) return { allow: false, kind: 'shell-mutation', reason: mutErr };
 
     return { allow: true };
@@ -670,6 +782,7 @@ module.exports = {
   extractApplyPatchPaths,
   checkShellCommandMutation,
   checkDastShellCommand,
+  resolveGuardPolicy,
   evaluateGuard,
 };
 
@@ -687,9 +800,14 @@ if (require.main === module) {
       personaStateDir: stateDir(process.env),
       defaultLevelFn: defaultLevel,
     });
-    if (!act.active) return;
+    const policy = resolveGuardPolicy(act, input);
+    if (!policy.active) return;
 
-    const res = evaluateGuard(input.tool_name || '', input.tool_input || {}, { cwd, env: process.env });
+    const res = evaluateGuard(input.tool_name || '', input.tool_input || {}, {
+      cwd,
+      env: process.env,
+      enforceReadOnlyFence: policy.enforceReadOnlyFence,
+    });
     if (!res.allow) {
       recordGuardBlock(sessionId, res.kind || 'blocked', cwd, process.env);
       emitDeny(res.reason);

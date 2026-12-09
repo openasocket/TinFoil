@@ -39,7 +39,7 @@ const {
   formatEnsembleRules,
 } = require(path.join(pkgRoot, 'hooks', 'lib.js'));
 const { parseCommand } = require(path.join(pkgRoot, 'hooks', 'prompt.js'));
-const { evaluateGuard } = require(path.join(pkgRoot, 'hooks', 'guard.js'));
+const { evaluateGuard, resolveGuardPolicy } = require(path.join(pkgRoot, 'hooks', 'guard.js'));
 const { formatPeerContext } = require(path.join(pkgRoot, 'hooks', 'peer-bridge.js'));
 const activation = require(path.join(pkgRoot, 'hooks', 'activation.js'));
 
@@ -138,7 +138,12 @@ export function enforceToolGuard(input = {}, output = {}, opts = {}) {
   const env = opts.env || process.env;
   const sessionId = opts.sessionId || resolveSessionId(input, env);
   const st = resolveEffectiveState(sessionId, env);
-  if (!st.active || st.level === 'off') return { allow: true };
+  const callerInput = {
+    ...(opts && typeof opts === 'object' ? opts : {}),
+    ...(input && typeof input === 'object' ? input : {}),
+  };
+  const policy = resolveGuardPolicy(st, callerInput);
+  if (!policy.active) return { allow: true };
 
   const toolName = String(
     (input && (input.tool || input.tool_name || input.toolName || input.name)) || ''
@@ -150,7 +155,11 @@ export function enforceToolGuard(input = {}, output = {}, opts = {}) {
     (input && input.input && typeof input.input === 'object' ? input.input : null) ||
     {};
   const cwd = (input && input.cwd) || (output && output.cwd) || opts.cwd || process.cwd();
-  const res = evaluateGuard(toolName, rawArgs, { cwd, env });
+  const res = evaluateGuard(toolName, rawArgs, {
+    cwd,
+    env,
+    enforceReadOnlyFence: policy.enforceReadOnlyFence,
+  });
   if (!res.allow) {
     recordGuardBlock(sessionId, res.kind || 'blocked', cwd, env);
     throw new Error(res.reason || 'Blocked by TinFoil read-only / DAST guard.');

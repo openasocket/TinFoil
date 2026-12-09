@@ -78,12 +78,12 @@ function normalizeCursorPayload(event, cursorInput) {
     source: safe.source || 'startup',
     harness: 'cursor',
   };
+  const callerAgentType = safe.agent_type || safe.subagent_type || safe.agent_name || safe.agent || safe.agentType || safe.subagentType || safe.agentName || '';
+  if (callerAgentType) base.agent_type = String(callerAgentType);
 
   if (event === 'beforeSubmitPrompt') {
     base.prompt = typeof safe.prompt === 'string' ? safe.prompt : String(safe.user_prompt || safe.message || '');
   } else if (event === 'subagentStart') {
-    const agentType = safe.agent_type || safe.subagent_type || safe.agent_name || safe.agent || '';
-    if (agentType) base.agent_type = String(agentType);
     if (typeof safe.prompt === 'string') base.prompt = safe.prompt;
   } else if (event === 'beforeShellExecution') {
     base.tool_name = 'Bash';

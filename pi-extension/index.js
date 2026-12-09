@@ -20,7 +20,7 @@ const {
   formatEnsembleRules,
 } = require('../hooks/lib.js');
 const activation = require('../hooks/activation.js');
-const { evaluateGuard } = require('../hooks/guard.js');
+const { evaluateGuard, resolveGuardPolicy } = require('../hooks/guard.js');
 const { formatPeerContext, readPeerContext } = require('../hooks/peer-bridge.js');
 
 export function parseTinfoilPiCommand(rawInput, currentLevel = 'off') {
@@ -68,6 +68,7 @@ export default function registerTinfoilPi(host) {
     });
     activeLevel = act.active ? act.level : 'off';
     activePersona = activation.resolveSessionPersona('tinfoil', sid, process.env, defaultAlterEgo);
+    return act;
   }
 
   function renderStatusStrip(ctx) {
@@ -180,12 +181,23 @@ export default function registerTinfoilPi(host) {
 
   host.on('tool_call', async (evt, ctx) => {
     const sid = resolveSessionId(evt, ctx);
-    syncFromActivation(sid);
-    if (!activeLevel || activeLevel === 'off') return;
+    const act = syncFromActivation(sid);
+    const callerInput = {
+      agent_type:
+        (evt && (evt.agent_type || evt.subagent_type || evt.agent_name || evt.agent || evt.agentType || evt.subagentType)) ||
+        (ctx && (ctx.agent_type || ctx.subagent_type || ctx.agent_name || ctx.agent || ctx.agentType || ctx.subagentType)) ||
+        '',
+    };
+    const policy = resolveGuardPolicy(act, callerInput);
+    if (!policy.active) return;
     const toolName = String((evt && (evt.toolName || evt.tool_name || evt.name)) || '');
     const toolInput = (evt && (evt.input || evt.tool_input || evt.args)) || {};
     const cwd = resolveCwd(evt, ctx);
-    const res = evaluateGuard(toolName, toolInput, { cwd, env: process.env });
+    const res = evaluateGuard(toolName, toolInput, {
+      cwd,
+      env: process.env,
+      enforceReadOnlyFence: policy.enforceReadOnlyFence,
+    });
     if (!res.allow) {
       recordGuardBlock(sid, res.kind || 'blocked', cwd, process.env);
       renderStatusStrip(ctx);
