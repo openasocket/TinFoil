@@ -1,6 +1,6 @@
 {
   "name": "tinfoil",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "private": true,
   "description": "Formal AppSec, SAST/DAST verification, universal scanner ingestion, and auditable security artifact generator (Paranoid Pete / Paranoid Petra) for the Crew Universe.",
   "license": "AGPL-3.0-only",
