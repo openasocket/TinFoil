@@ -32,7 +32,7 @@ function emitAllArtifacts({
   shared = true,
   writeIndex = true,
   appendRainmaker = false,
-  toolVersion = '0.2.5',
+  toolVersion = '0.2.6',
 }) {
   const gitStamp = getGitStamp(repoRoot);
   const outInfo = resolveContainedPath(repoRoot, outDir, 'artifact output directory');

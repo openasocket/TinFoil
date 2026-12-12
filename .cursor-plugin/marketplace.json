@@ -5,7 +5,7 @@
   },
   "metadata": {
     "description": "Formal AppSec, scoped DAST attestation, universal SAST/DAST correlation, and auditable SARIF/STRIDE/HTML/PDF security reports.",
-    "version": "0.2.5"
+    "version": "0.2.6"
   },
   "plugins": [
     {

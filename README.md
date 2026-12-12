@@ -22,7 +22,7 @@
   <img src="https://img.shields.io/badge/fence-Read--Only%20Source%20%26%20Fail--Closed%20DAST%20Lock-111714?style=flat-square&labelColor=0b0e0c&color=ef4444" alt="Read-Only Source and Fail-Closed DAST Lock">
   <img src="https://img.shields.io/badge/store-.tinfoil.json%20%C2%B7%20Two--Tier%20%2B%20Enclave%20Memory-111714?style=flat-square&labelColor=0b0e0c&color=38bdf8" alt=".tinfoil.json Two-Tier + Enclave Memory">
   <img src="https://img.shields.io/badge/harnesses-9%20AI%20Coding%20Agents-111714?style=flat-square&labelColor=0b0e0c&color=f59e0b" alt="9 AI Coding Agent Harnesses">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/version-v0.2.5%20%C2%B7%20AGPL--3.0-111714?style=flat-square&labelColor=0b0e0c&color=22c55e" alt="v0.2.5 AGPL-3.0-only"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/version-v0.2.6%20%C2%B7%20AGPL--3.0-111714?style=flat-square&labelColor=0b0e0c&color=22c55e" alt="v0.2.6 AGPL-3.0-only"></a>
 </p>
 
 <p align="center">
