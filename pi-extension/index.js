@@ -22,6 +22,7 @@ const {
 const activation = require('../hooks/activation.js');
 const { evaluateGuard, resolveGuardPolicy } = require('../hooks/guard.js');
 const { formatPeerContext, readPeerContext } = require('../hooks/peer-bridge.js');
+const { maybeSpawnBackgroundUpdateCheck } = require('../lib/auto-update.js');
 
 export function parseTinfoilPiCommand(rawInput, currentLevel = 'off') {
   const trimmed = String(rawInput || '').trim();
@@ -163,6 +164,7 @@ export default function registerTinfoilPi(host) {
   }
 
   host.on('session_start', async (evt, ctx) => {
+    try { maybeSpawnBackgroundUpdateCheck({ env: process.env, harness: 'pi' }); } catch { /* best-effort */ }
     syncFromActivation(resolveSessionId(evt, ctx));
     renderStatusStrip(ctx);
   });

@@ -20,6 +20,7 @@ const {
   markPersonaHydrated,
 } = require('./lib');
 const { formatPeerContext } = require('./peer-bridge');
+const { maybeSpawnBackgroundUpdateCheck } = require('../lib/auto-update');
 
 function buildFullTinfoilContext(input = {}, env = process.env, ensembleInfoOverride = null, levelOverride = null) {
   const safeInput = input || {};
@@ -49,11 +50,22 @@ function buildFullTinfoilContext(input = {}, env = process.env, ensembleInfoOver
   return text;
 }
 
-function handleSessionStart(input = {}, env = process.env) {
+function handleSessionStart(input = {}, env = process.env, options = {}) {
   const safeInput = input || {};
   const safeEnv = env || process.env;
   const sessionId = safeInput.session_id || safeInput.sessionId || '';
   const cwd = safeInput.cwd || process.cwd();
+
+  // Zero-token, <1ms non-blocking solo daily auto-update trigger (emits 0 stdout bytes)
+  try {
+    const autoUpdateOpts = options && typeof options === 'object' && options.autoUpdate ? options.autoUpdate : {};
+    maybeSpawnBackgroundUpdateCheck({
+      env: safeEnv,
+      harness: safeInput.harness || null,
+      ...autoUpdateOpts,
+    });
+  } catch { /* best-effort */ }
+
   const act = _act.resolveActivation('tinfoil', sessionId, safeEnv, {
     personaStateDir: stateDir(safeEnv),
     defaultLevelFn: defaultLevel,

@@ -42,6 +42,7 @@ const { parseCommand } = require(path.join(pkgRoot, 'hooks', 'prompt.js'));
 const { evaluateGuard, resolveGuardPolicy } = require(path.join(pkgRoot, 'hooks', 'guard.js'));
 const { formatPeerContext } = require(path.join(pkgRoot, 'hooks', 'peer-bridge.js'));
 const activation = require(path.join(pkgRoot, 'hooks', 'activation.js'));
+const { maybeSpawnBackgroundUpdateCheck } = require(path.join(pkgRoot, 'lib', 'auto-update.js'));
 
 const SKILL_COMMANDS = [
   'tinfoil-audit',
@@ -197,6 +198,7 @@ export default {
   id: 'tinfoil',
 
   async setup(hostCtx) {
+    try { maybeSpawnBackgroundUpdateCheck({ env: process.env, harness: 'opencode' }); } catch { /* best-effort */ }
     const skills = loadBundledSkills();
     if (hostCtx?.skill?.transform) {
       await hostCtx.skill.transform((registry) => {
@@ -258,6 +260,7 @@ export default {
   },
 
   async server() {
+    try { maybeSpawnBackgroundUpdateCheck({ env: process.env, harness: 'opencode' }); } catch { /* best-effort */ }
     return {
       config: async (cfg) => {
         cfg.skills = cfg.skills || {};

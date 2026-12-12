@@ -55,6 +55,13 @@ const {
 const { readPeerContext } = require('../hooks/peer-bridge');
 const { checkCrewStoreJson, normalizeRepoRelPath } = require('../lib/censor');
 const {
+  MAX_AUTO_UPDATE_CLI_BYTES,
+  checkAndMaybeAutoUpdate,
+  getAutoUpdateStatusSummary,
+  parseIntervalHours,
+  updateAutoUpdateConfig,
+} = require('../lib/auto-update');
+const {
   assertNotSymlinkIfExists,
   isPlainObject,
   readJsonObjectBounded,
@@ -283,6 +290,16 @@ function parseArgs(argv = []) {
     base: '',
     head: '',
     failOn: '',
+    // auto-update options
+    help: false,
+    harness: null,
+    intervalHours: undefined,
+    enable: false,
+    disable: false,
+    toggle: false,
+    force: false,
+    checkOnly: false,
+    background: false,
   };
 
   for (let i = 1; i < argv.length; i += 1) {
@@ -334,6 +351,17 @@ function parseArgs(argv = []) {
     else if (a === '--id' && argv[i + 1]) opts.findingId = argv[++i];
     else if (a === '--reason' && argv[i + 1]) opts.reason = argv[++i];
     else if (a === '--expires' && argv[i + 1]) opts.expires = argv[++i];
+    else if (a === '--harness' && argv[i + 1]) opts.harness = argv[++i];
+    else if (a.startsWith('--harness=')) opts.harness = a.slice('--harness='.length);
+    else if (a === '--interval-hours' && argv[i + 1]) opts.intervalHours = argv[++i];
+    else if (a.startsWith('--interval-hours=')) opts.intervalHours = a.slice('--interval-hours='.length);
+    else if (a === '--enable') opts.enable = true;
+    else if (a === '--disable') opts.disable = true;
+    else if (a === '--toggle') opts.toggle = true;
+    else if (a === '--force') opts.force = true;
+    else if (a === '--check-only') opts.checkOnly = true;
+    else if (a === '--background') opts.background = true;
+    else if (a === '--help' || a === '-h') opts.help = true;
     else if (!a.startsWith('-') && !opts.subAction) opts.subAction = a;
   }
   return opts;
@@ -360,15 +388,124 @@ function usage() {
     '  reverify      Update existing findings.json with targeted post-fix scan/test receipts ([--enclave] [--local-reports])',
     '  waive         Record a time-bounded, censored waiver on an existing finding (--id --reason --expires)',
     '  memory        Manage TinFoil private enclave memory (inspect|pin|edit|forget|reset)',
+    '  update        Manage TinFoil solo-mode daily auto-update (status|config|check [--harness <id>] [--interval-hours <1..168>] [--enable|--disable|--toggle] [--force] [--check-only] [--background] [--json])',
     '  help          Show this usage text',
   ].join('\n');
 }
 
-async function runCli(argv = process.argv.slice(2)) {
+async function runCli(argv = process.argv.slice(2), cliOptions = {}) {
   const opts = parseArgs(argv);
+  const env = (cliOptions && cliOptions.env) || process.env;
+  const autoUpdateOverrides = (cliOptions && cliOptions.autoUpdate) || {};
 
   if (opts.cmd === 'help' || opts.cmd === '--help' || opts.cmd === '-h') {
     return { exitCode: 0, output: usage() };
+  }
+
+  if (opts.cmd === 'update') {
+    const sub = (opts.subAction || '').toLowerCase();
+    if (!sub || sub === 'help' || opts.help) {
+      return {
+        exitCode: 0,
+        output: [
+          'Usage:',
+          '  tinfoil update status [--harness <id>] [--json]',
+          '  tinfoil update config [--enable|--disable|--toggle] [--interval-hours <1..168>] [--json]',
+          '  tinfoil update check [--harness <id>] [--force] [--check-only] [--background] [--json]',
+        ].join('\n'),
+      };
+    }
+
+    try {
+      if (sub === 'status') {
+        const summary = getAutoUpdateStatusSummary({
+          ...autoUpdateOverrides,
+          env,
+          harness: opts.harness || null,
+        });
+        if (opts.json) {
+          return { exitCode: 0, data: summary, maxStdoutBytes: MAX_AUTO_UPDATE_CLI_BYTES };
+        }
+        const lines = [
+          `TinFoil Solo Auto-Update: ${summary.enabled ? 'ENABLED' : 'DISABLED'} (every ${summary.intervalHours}h${summary.deferredToFlashmob ? ' · deferred to CrewFlashMob' : ''})`,
+          `  Installed Version : v${summary.installedVersion}`,
+          `  Latest Known      : ${summary.latestVersion ? `v${summary.latestVersion}` : '(not checked yet)'}`,
+          `  Status            : ${summary.status}${summary.enclaveBlocked ? ' (enclave/no-network)' : ''}`,
+          `  CLI Harness       : ${summary.harness} (${summary.isCliHarness ? 'eligible for auto-update' : 'non-CLI; check-only'})`,
+          `  Last Checked      : ${summary.lastCheckedAt || 'never'}`,
+          `  Next Check        : ${summary.nextCheckAt || 'disabled'}`,
+          ...(summary.lastUpdatedAt ? [`  Last Updated      : ${summary.lastUpdatedAt} (from v${summary.lastUpdatedFrom || '?'})`] : []),
+          ...(summary.lastError ? [`  Last Error        : ${summary.lastError}`] : []),
+        ];
+        return { exitCode: 0, output: lines.join('\n'), data: summary };
+      }
+
+      if (sub === 'config') {
+        const modeFlags = [opts.enable, opts.disable, opts.toggle].filter(Boolean).length;
+        if (modeFlags > 1) {
+          return { exitCode: 2, error: 'Specify at most one of --enable, --disable, or --toggle' };
+        }
+        const patch = {};
+        if (opts.enable) patch.enabled = true;
+        if (opts.disable) patch.enabled = false;
+        if (opts.toggle) patch.toggle = true;
+        if (opts.intervalHours !== undefined) {
+          patch.intervalHours = parseIntervalHours(opts.intervalHours);
+        }
+        const saved = updateAutoUpdateConfig(patch, { ...autoUpdateOverrides, env });
+        const summary = getAutoUpdateStatusSummary({ ...autoUpdateOverrides, env, harness: opts.harness || null });
+        if (opts.json) {
+          return { exitCode: 0, data: summary, maxStdoutBytes: MAX_AUTO_UPDATE_CLI_BYTES };
+        }
+        return {
+          exitCode: 0,
+          output: `TinFoil solo auto-update -> ${saved.enabled ? 'ENABLED' : 'DISABLED'} (interval: ${saved.intervalHours}h)`,
+          data: summary,
+        };
+      }
+
+      if (sub === 'check') {
+        const res = await checkAndMaybeAutoUpdate({
+          ...autoUpdateOverrides,
+          env,
+          harness: opts.harness || null,
+          force: opts.force,
+          checkOnly: opts.checkOnly,
+        });
+        if (opts.background) {
+          return { exitCode: 0, silent: true, data: res };
+        }
+        if (opts.json) {
+          return {
+            exitCode: res.ok === false ? 1 : 0,
+            data: res,
+            maxStdoutBytes: MAX_AUTO_UPDATE_CLI_BYTES,
+          };
+        }
+        const msg = res.status === 'deferred_to_flashmob'
+          ? 'TinFoil solo auto-update deferred to CrewFlashMob (8h updater owns installed personas)'
+          : res.updated
+            ? `Updated TinFoil v${res.previousVersion} -> v${res.installedVersion} (${res.harness})`
+            : res.status === 'up_to_date'
+              ? `TinFoil v${res.installedVersion} is up to date`
+              : res.status === 'update_available'
+                ? `TinFoil update available: v${res.installedVersion} -> v${res.latestVersion}${res.error ? ` (${res.error})` : ''}`
+                : res.status === 'skipped_non_cli'
+                  ? `TinFoil update available: v${res.installedVersion} -> v${res.latestVersion} (skipped auto-update outside CLI harness: ${res.harness})`
+                  : res.status === 'skipped_disabled'
+                    ? 'TinFoil solo auto-update is disabled (run `tinfoil update config --enable` or use `--force`)'
+                    : res.status === 'skipped_enclave'
+                      ? 'TinFoil solo auto-update skipped (enclave/no-network mode)'
+                      : res.status === 'error'
+                        ? `TinFoil update check failed: ${res.error || 'unknown error'}`
+                        : `TinFoil solo auto-update status: ${res.status}${res.nextCheckAt ? ` (next check ${res.nextCheckAt})` : ''}`;
+        return { exitCode: res.ok === false ? 1 : 0, output: msg, data: res };
+      }
+
+      return { exitCode: 2, error: `Unknown update action: ${sub} (expected status|config|check)` };
+    } catch (err) {
+      return { exitCode: err.exitCode || 2, error: err.message };
+    }
   }
 
   if (opts.cmd === 'tools' || opts.cmd === 'doctor' || opts.cmd === 'inventory') {
@@ -1115,7 +1252,9 @@ async function runCli(argv = process.argv.slice(2)) {
 if (require.main === module) {
   runCli(process.argv.slice(2))
     .then((res) => {
-      if (res.output) {
+      if (res.silent) {
+        // Background mode: emit 0 bytes
+      } else if (res.output) {
         process.stdout.write(res.output + '\n');
       } else if (res.error) {
         if (res.approvalPrompt) process.stderr.write(res.approvalPrompt + '\n\n');
