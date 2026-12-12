@@ -135,7 +135,7 @@ All skills run strictly **read-only on product source code**, writing only to al
 | [`/tinfoil-reverify`](skills/tinfoil-reverify/SKILL.md) | Read-only source · Tier 1 + deliverables | Targeted post-fix re-run of affected SAST rules / dynamic exploit reproducers / test receipts to transition findings to `verified-fixed` (or reopen regressions/expired waivers). |
 | [`/tinfoil-report`](skills/tinfoil-report/SKILL.md) | Read-only source · Tier 1 + deliverables | Generates `findings.sarif`, `findings.json`, `findings.csv`, `threat-model.md`, `attack-surface.json`, `attack-graph.mmd`, `security-report.html`/`.pdf`, `remediation-handoff.md`, and `.tinfoil.json`. |
 | [`/tinfoil-memory`](skills/tinfoil-memory/SKILL.md) | Enclave memory (`0o600`, `RT-GATE-01`) | Enclave-aware memory manager (`inspect \| pin \| edit \| forget \| reset`) for `$CREW_CONFIG_DIR/memory/agents/tinfoil/memory.json`. |
-| [`@tinfoil-auditor`](agents/tinfoil-auditor.md) | Strictly read-only subagent | Native security auditor subagent (`permissionMode: plan`, `maxTurns: 20`, `model: sonnet`, `effort: medium`, blocks `Agent`, `Task`, `TeamCreate`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`). |
+| [`@tinfoil-auditor`](agents/tinfoil-auditor.md) | Strictly read-only subagent | Native security auditor subagent (`permissionMode: plan`, `maxTurns: 500`, `model: sonnet`, `effort: medium`, blocks `Agent`, `Task`, `TeamCreate`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`). |
 
 ### CLI Commands, Flags & Activation Modes
 

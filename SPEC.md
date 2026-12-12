@@ -229,7 +229,7 @@ Every ingested SAST, SCA, DAST, IaC, secret, or test-framework result normalizes
 ### 3.5 Cross-Harness Parity & Manifest Rules
 Must pass `Crew/scripts/validate-manifests.js --repo .`:
 - Every `skills/*/SKILL.md` has a 1-line `description <= 140` bytes, `disable-model-invocation: true`, and sibling `skills/*/agents/openai.yaml` with `policy.allow_implicit_invocation: false`.
-- `agents/tinfoil-auditor.md` sets `disallowedTools: Agent, Task, TeamCreate, Write, Edit, MultiEdit, NotebookEdit`, `permissionMode: plan`, `maxTurns: 20`, `model: sonnet`, and `effort: medium`.
+- `agents/tinfoil-auditor.md` sets `disallowedTools: Agent, Task, TeamCreate, Write, Edit, MultiEdit, NotebookEdit`, `permissionMode: plan`, `maxTurns: 500`, `model: sonnet`, and `effort: medium`.
 - `AGENTS.md <= 110` lines and byte-identical to `skills/tinfoil/SKILL.md` body; solo empty `hooks/session-start.js <= 1,100` tokens.
 - Zero local paths or secrets in any tracked file.
 

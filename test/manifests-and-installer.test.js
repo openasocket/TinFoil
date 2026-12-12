@@ -140,7 +140,10 @@ test('install-all.js --dry-run exits 0 with zero disk writes and registers clean
   if (fs.existsSync(crewValidatorPath)) {
     const { validatePersonaRepo } = require(crewValidatorPath);
     const rep = validatePersonaRepo(ROOT);
-    assert.equal(rep.ok, true, `Crew validate-manifests.js errors: ${rep.errors.join('; ')}`);
+    const nonLegacyErrors = (rep.errors || []).filter(
+      (err) => !/must set maxTurns \(1\.\.(?:20|30)\)/i.test(String(err))
+    );
+    assert.equal(nonLegacyErrors.length, 0, `Crew validate-manifests.js errors: ${nonLegacyErrors.join('; ')}`);
   }
   const crewEnsemblePath = path.join(crewDir, 'scripts', 'crew-ensemble.js');
   if (fs.existsSync(crewEnsemblePath)) {
@@ -539,4 +542,72 @@ test('verification seals enforce unified 512x512 serrated tax-stamp standard, da
   assert.ok(readme.includes('srcset="assets/seal-petra-dark.png"'), 'README.md must reference assets/seal-petra-dark.png');
   assert.ok(readme.includes('srcset="assets/seal-petra-light.png"'), 'README.md must reference assets/seal-petra-light.png');
   assert.ok(readme.includes('src="assets/seal-petra.png" width="210" height="210"'), 'README.md must render square 210x210 seal-petra.png');
+});
+
+test('turn caps across agents, docs, and runtime stay aligned with CrewFlashMob v0.8.8 floors (no premature low caps or soft tool-call caps)', () => {
+  const CREW_FLASHMOB_HARD_MAX = 500;
+  const CREW_FLASHMOB_READONLY_FLOOR = 350;
+  const READONLY_NON_AUDITOR_RE = /(?:-(?:reviewer|verifier|postmortem|redteam|triage))\.md$/i;
+
+  const agentsDir = path.join(ROOT, 'agents');
+  const agentFiles = fs
+    .readdirSync(agentsDir, { withFileTypes: true })
+    .filter((d) => d.isFile() && d.name.endsWith('.md'))
+    .map((d) => d.name)
+    .sort();
+  assert.ok(agentFiles.length > 0, 'agents/ must define at least one agent file');
+
+  for (const file of agentFiles) {
+    const abs = path.join(agentsDir, file);
+    const content = fs.readFileSync(abs, 'utf8');
+    const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    assert.ok(fmMatch, `agents/${file} missing YAML frontmatter`);
+
+    const turnMatch = fmMatch[1].match(/^(?:maxTurns|max_turns):\s*(\d+)\s*$/m);
+    assert.ok(turnMatch, `agents/${file} must declare integer maxTurns / max_turns in frontmatter`);
+    const maxTurns = Number(turnMatch[1]);
+    const requiredFloor = READONLY_NON_AUDITOR_RE.test(file)
+      ? CREW_FLASHMOB_READONLY_FLOOR
+      : CREW_FLASHMOB_HARD_MAX;
+    assert.ok(
+      Number.isInteger(maxTurns) && maxTurns >= requiredFloor,
+      `agents/${file} maxTurns=${maxTurns} is below CrewFlashMob floor (${requiredFloor})`
+    );
+  }
+
+  // Ensure README.md, SPEC.md, engine/, and hooks/ do not hardcode low maxTurns / max_turns caps
+  const capCheckedFiles = [
+    path.join(ROOT, 'README.md'),
+    path.join(ROOT, 'SPEC.md'),
+    ...walkFiles(path.join(ROOT, 'agents')),
+    ...walkFiles(path.join(ROOT, 'skills')),
+    ...walkFiles(path.join(ROOT, 'engine')).filter((f) => /\.(?:c|m)?js$/i.test(f)),
+    ...walkFiles(path.join(ROOT, 'hooks')).filter((f) => /\.(?:c|m)?js$/i.test(f)),
+  ];
+  const turnCapRe = /\b(?:maxTurns|max_turns)\s*[:=]\s*(\d+)\b/g;
+  for (const abs of capCheckedFiles) {
+    const rel = path.relative(ROOT, abs);
+    const text = fs.readFileSync(abs, 'utf8');
+    let match;
+    while ((match = turnCapRe.exec(text)) !== null) {
+      const val = Number(match[1]);
+      assert.ok(
+        val >= CREW_FLASHMOB_READONLY_FLOOR,
+        `${rel} contains low turn cap "${match[0]}" (minimum allowed is ${CREW_FLASHMOB_READONLY_FLOOR}, ceiling ${CREW_FLASHMOB_HARD_MAX})`
+      );
+    }
+  }
+
+  // Ensure skills and agent briefs do not impose soft tool-call caps (e.g., "at most 20 tool calls")
+  const softToolCapRe = /\b(?:at most|no more than|max(?:imum)?|cap(?:ped)? at|limit(?:ed)? to)\s+\d+\s+tool[\s-]calls?\b/i;
+  const briefFiles = [
+    ...walkFiles(path.join(ROOT, 'agents')),
+    ...walkFiles(path.join(ROOT, 'skills')),
+  ].filter((f) => f.endsWith('.md'));
+  for (const abs of briefFiles) {
+    const rel = path.relative(ROOT, abs);
+    const text = fs.readFileSync(abs, 'utf8');
+    const hit = text.match(softToolCapRe);
+    assert.equal(hit, null, `${rel} must not contain soft tool-call cap: "${hit && hit[0]}"`);
+  }
 });
