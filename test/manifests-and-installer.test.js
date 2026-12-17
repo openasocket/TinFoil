@@ -57,6 +57,38 @@ test('AGENTS.md <= 110 lines and byte-identical to skills/tinfoil/SKILL.md body'
   assert.ok(fs.existsSync(path.join(ROOT, 'skills', 'tinfoil-memory', 'SKILL.md')), 'tinfoil-memory skill required');
 });
 
+test('skills/tinfoil/SKILL.md embeds compact (<= 480 B) standalone Micro-Spark hook with gate, when, and how', () => {
+  const skillMd = fs.readFileSync(path.join(ROOT, 'skills', 'tinfoil', 'SKILL.md'), 'utf8');
+  const microSparkLines = skillMd.split(/\r?\n/).filter((line) => /^\s*-\s+\*\*Micro-Spark/i.test(line));
+  assert.equal(microSparkLines.length, 1, 'skills/tinfoil/SKILL.md must define exactly one standalone Micro-Spark bullet');
+
+  const hookLine = microSparkLines[0];
+  const hookBytes = Buffer.byteLength(hookLine, 'utf8');
+  assert.ok(hookBytes > 0 && hookBytes <= 480, `Micro-Spark hook is ${hookBytes} UTF-8 bytes (max 480)`);
+
+  // Gate & zero-bloat skip
+  assert.match(hookLine, /CREW_MICROSPARK/);
+  assert.match(hookLine, /CREW_MICROSPARK_STANDALONE/);
+  assert.match(hookLine, /microspark\.json/);
+  assert.match(hookLine, /0-token skip/i);
+
+  // When to use (standalone triggers + Wave 1 exclusion)
+  assert.match(hookLine, /When:/);
+  assert.match(hookLine, /threat-model/i);
+  assert.match(hookLine, /Stage 1->2/);
+  assert.match(hookLine, /trust-boundary/i);
+  assert.match(hookLine, /never Wave 1/i);
+
+  // How to use (zero-tool check, wire marker, CLI contract/toggle)
+  assert.match(hookLine, /How:/);
+  assert.match(hookLine, /zero-tool/i);
+  assert.match(hookLine, /SPARK_HYPOTHESIS \| id=SPK-## \| breaks=A#\|none/);
+  assert.match(hookLine, /crew-flashmob microspark/);
+  assert.match(hookLine, /persona-contract/);
+  assert.match(hookLine, /toggle/);
+  assert.match(hookLine, /--persona tinfoil/);
+});
+
 test('install-all.js --dry-run exits 0 with zero disk writes and registers clean §4.5 descriptor without installerTargets', () => {
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'tinfoil-home-'));
   const tmpCrew = path.join(tmpHome, '.config', 'crew');
