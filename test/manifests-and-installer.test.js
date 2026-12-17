@@ -57,8 +57,12 @@ test('AGENTS.md <= 110 lines and byte-identical to skills/tinfoil/SKILL.md body'
   assert.ok(fs.existsSync(path.join(ROOT, 'skills', 'tinfoil-memory', 'SKILL.md')), 'tinfoil-memory skill required');
 });
 
-test('skills/tinfoil/SKILL.md embeds compact (<= 480 B) standalone Micro-Spark hook with gate, when, and how', () => {
-  const skillMd = fs.readFileSync(path.join(ROOT, 'skills', 'tinfoil', 'SKILL.md'), 'utf8');
+test('Micro-Spark regression: skills/tinfoil/SKILL.md enforces gate, triggers, SPARK_HYPOTHESIS format, Wave 1 exclusion, byte budgets, and standby frontmatter', () => {
+  const skillPath = path.join(ROOT, 'skills', 'tinfoil', 'SKILL.md');
+  const agentsPath = path.join(ROOT, 'AGENTS.md');
+  const skillMd = fs.readFileSync(skillPath, 'utf8');
+  const agentsMd = fs.readFileSync(agentsPath, 'utf8');
+
   const microSparkLines = skillMd.split(/\r?\n/).filter((line) => /^\s*-\s+\*\*Micro-Spark/i.test(line));
   assert.equal(microSparkLines.length, 1, 'skills/tinfoil/SKILL.md must define exactly one standalone Micro-Spark bullet');
 
@@ -66,27 +70,64 @@ test('skills/tinfoil/SKILL.md embeds compact (<= 480 B) standalone Micro-Spark h
   const hookBytes = Buffer.byteLength(hookLine, 'utf8');
   assert.ok(hookBytes > 0 && hookBytes <= 480, `Micro-Spark hook is ${hookBytes} UTF-8 bytes (max 480)`);
 
-  // Gate & zero-bloat skip
-  assert.match(hookLine, /CREW_MICROSPARK/);
-  assert.match(hookLine, /CREW_MICROSPARK_STANDALONE/);
-  assert.match(hookLine, /microspark\.json/);
+  // (a) Gate & zero-bloat skip conditions
   assert.match(hookLine, /0-token skip/i);
+  assert.match(hookLine, /\btrivial\b/i);
+  assert.match(hookLine, /crew-flashmob/i);
+  assert.match(hookLine, /CREW_MICROSPARK=off/);
+  assert.match(hookLine, /CREW_MICROSPARK_STANDALONE=0/);
+  assert.match(hookLine, /microspark\.json/);
 
-  // When to use (standalone triggers + Wave 1 exclusion)
+  // (b) TinFoil standalone triggers (WHEN to use)
   assert.match(hookLine, /When:/);
   assert.match(hookLine, /threat-model/i);
-  assert.match(hookLine, /Stage 1->2/);
+  assert.match(hookLine, /audit Stage 1->2/);
   assert.match(hookLine, /trust-boundary/i);
-  assert.match(hookLine, /never Wave 1/i);
 
-  // How to use (zero-tool check, wire marker, CLI contract/toggle)
+  // (c) SPARK_HYPOTHESIS | wire format & toggle command (HOW to use)
   assert.match(hookLine, /How:/);
   assert.match(hookLine, /zero-tool/i);
-  assert.match(hookLine, /SPARK_HYPOTHESIS \| id=SPK-## \| breaks=A#\|none/);
+  assert.match(hookLine, /\b1-3\b/);
+  assert.match(
+    hookLine,
+    /SPARK_HYPOTHESIS \| id=SPK-## \| breaks=A#\|none \| target= \| hypothesis= \| check=/
+  );
   assert.match(hookLine, /crew-flashmob microspark/);
   assert.match(hookLine, /persona-contract/);
   assert.match(hookLine, /toggle/);
   assert.match(hookLine, /--persona tinfoil/);
+
+  // (d) Wave 1 divergence exclusion (Wave 2 sharpen / standalone only)
+  assert.match(hookLine, /Wave 2/i);
+  assert.match(hookLine, /standalone/i);
+  assert.match(hookLine, /never Wave 1/i);
+
+  // (e) SKILL.md byte budget + disable-model-invocation: true + description <= 140 B (+ AGENTS.md mirror parity)
+  const skillBytes = Buffer.byteLength(skillMd, 'utf8');
+  assert.ok(skillBytes > 0 && skillBytes <= 24576, `skills/tinfoil/SKILL.md is ${skillBytes} UTF-8 bytes (max 24576)`);
+  const skillBody = skillMd.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n+/, '');
+  const skillBodyBytes = Buffer.byteLength(skillBody, 'utf8');
+  assert.ok(skillBodyBytes <= 4400, `skills/tinfoil/SKILL.md body is ${skillBodyBytes} UTF-8 bytes (max 4400 for <=1,100-token solo budget)`);
+
+  const fmMatch = skillMd.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
+  assert.ok(fmMatch, 'skills/tinfoil/SKILL.md missing YAML frontmatter');
+  assert.match(
+    fmMatch[1],
+    /^disable-model-invocation:\s*true\s*$/m,
+    'skills/tinfoil/SKILL.md must set disable-model-invocation: true'
+  );
+  const descMatch = fmMatch[1].match(/^description:\s*(.+)$/m);
+  assert.ok(descMatch, 'skills/tinfoil/SKILL.md missing single-line description');
+  const rawDesc = descMatch[1].trim();
+  const unquotedDesc =
+    (rawDesc.startsWith('"') && rawDesc.endsWith('"')) || (rawDesc.startsWith("'") && rawDesc.endsWith("'"))
+      ? rawDesc.slice(1, -1)
+      : rawDesc;
+  const descBytes = Buffer.byteLength(unquotedDesc, 'utf8');
+  assert.ok(descBytes > 0 && descBytes <= 140, `skills/tinfoil/SKILL.md description is ${descBytes} UTF-8 bytes (max 140)`);
+
+  const agentsMicroSparkLines = agentsMd.split(/\r?\n/).filter((line) => /^\s*-\s+\*\*Micro-Spark/i.test(line));
+  assert.deepEqual(agentsMicroSparkLines, microSparkLines, 'AGENTS.md must mirror the exact Micro-Spark hook bullet');
 });
 
 test('install-all.js --dry-run exits 0 with zero disk writes and registers clean §4.5 descriptor without installerTargets', () => {
